@@ -5,13 +5,10 @@ use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::engine::{LedCmd, LedShared};
+use crate::engine::{LedCmd, LedShared, UiEvent};
 use crate::i18n::Lang;
 use crate::model::LedMode;
-use crate::win_api::{
-    get_foreground_hwnd, hide_hwnd, is_window_visible, show_hwnd_on_cursor_monitor,
-    wake_hidden_hwnd,
-};
+use crate::win_api::{get_foreground_hwnd, hide_hwnd, is_window_visible, wake_hidden_hwnd};
 
 pub enum TrayAction {
     OpenDataFolder,
@@ -92,9 +89,9 @@ impl AppTray {
                     sh_icon.visible.store(false, Ordering::Relaxed);
                     hide_hwnd(hwnd);
                 } else {
+                    sh_icon.push_event(UiEvent::ShowPopup);
                     sh_icon.visible.store(true, Ordering::Relaxed);
-                    let pinned = sh_icon.pinned.load(Ordering::Relaxed);
-                    show_hwnd_on_cursor_monitor(hwnd, pinned);
+                    wake_hidden_hwnd(hwnd);
                     ctx_icon.request_repaint();
                 }
             }
@@ -104,9 +101,9 @@ impl AppTray {
         let sh_menu = shared;
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == id_open {
+                sh_menu.push_event(UiEvent::ShowPopup);
                 sh_menu.visible.store(true, Ordering::Relaxed);
-                let pinned = sh_menu.pinned.load(Ordering::Relaxed);
-                show_hwnd_on_cursor_monitor(hwnd, pinned);
+                wake_hidden_hwnd(hwnd);
                 ctx_menu.request_repaint();
             } else if event.id == id_power {
                 let _ = cmd_tx.send(LedCmd::TogglePower);
@@ -124,11 +121,12 @@ impl AppTray {
                     wake_hidden_hwnd(hwnd);
                 }
             } else if event.id == id_quit {
-                sh_menu.visible.store(true, Ordering::Relaxed);
-                let pinned = sh_menu.pinned.load(Ordering::Relaxed);
-                show_hwnd_on_cursor_monitor(hwnd, pinned);
                 let _ = tx.send(TrayAction::Quit);
-                ctx_menu.request_repaint();
+                if sh_menu.visible.load(Ordering::Relaxed) {
+                    ctx_menu.request_repaint();
+                } else {
+                    wake_hidden_hwnd(hwnd);
+                }
             }
         }));
 

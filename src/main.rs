@@ -10,6 +10,7 @@ mod model;
 mod protocol;
 mod tray;
 mod ui;
+mod updater;
 mod win_api;
 
 use std::sync::Arc;
@@ -57,10 +58,10 @@ fn main() -> eframe::Result<()> {
             .with_title("monoled")
             .with_icon(app_icon)
             .with_inner_size([820.0, 580.0])
-            .with_min_inner_size([700.0, 500.0])
+            .with_min_inner_size([740.0, 500.0])
             .with_decorations(false)
             .with_transparent(false)
-            .with_visible(!start_minimized),
+            .with_visible(false),
         ..Default::default()
     };
 

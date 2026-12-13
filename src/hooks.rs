@@ -18,9 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::engine::{LedCmd, LedShared, UiEvent};
 use crate::model::LedMode;
-use crate::win_api::{
-    get_foreground_hwnd, hide_hwnd, is_window_visible, show_hwnd_on_cursor_monitor, to_wide,
-};
+use crate::win_api::{get_foreground_hwnd, hide_hwnd, is_window_visible, to_wide, wake_hidden_hwnd};
 
 const HK_POWER: i32 = 1;
 const HK_POPUP: i32 = 2;
@@ -192,10 +190,9 @@ unsafe extern "system" fn hook_wnd_proc(
                             hctx.shared.visible.store(false, Ordering::Relaxed);
                             hide_hwnd(main_hwnd);
                         } else {
-                            hctx.shared.visible.store(true, Ordering::Relaxed);
-                            let pinned = hctx.shared.pinned.load(Ordering::Relaxed);
-                            show_hwnd_on_cursor_monitor(main_hwnd, pinned);
                             hctx.shared.push_event(UiEvent::ShowPopup);
+                            hctx.shared.visible.store(true, Ordering::Relaxed);
+                            wake_hidden_hwnd(main_hwnd);
                             hctx.egui_ctx.request_repaint();
                         }
                     }

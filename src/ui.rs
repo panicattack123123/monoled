@@ -18,9 +18,11 @@ use crate::model::{
 };
 use crate::protocol::{hsv_to_rgb, rgb_to_hsv, ChannelOrder, HARDWARE_EFFECTS};
 use crate::tray::{AppTray, TrayAction};
+use crate::updater::{open_url, UpdaterHandle};
 use crate::win_api::{
-    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, set_autostart,
-    set_hwnd_topmost, show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, SingleInstanceGuard,
+    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, park_hwnd_offscreen,
+    position_hwnd_on_cursor_monitor, set_autostart, set_hwnd_topmost, show_hwnd_on_cursor_monitor,
+    spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
 };
 
 // Exact mono suite Monochrome Glass Palette
@@ -49,12 +51,16 @@ pub struct MonoledApp {
     cmd_tx: Sender<LedCmd>,
     _instance_guard: Arc<SingleInstanceGuard>,
     tray: Option<AppTray>,
+    updater: UpdaterHandle,
     hwnd: isize,
     tab: Tab,
     dwm_applied: bool,
     shown_at: Instant,
     startup_stage: u8,
     hide_after_first_frame: bool,
+    was_visible: bool,
+    pending_reveal: bool,
+    repaint_burst: u8,
 
     wheel_tex: Option<TextureHandle>,
     hex_buf: String,
@@ -65,7 +71,7 @@ pub struct MonoledApp {
 
     autostart_cached: bool,
     status_toast: Option<(String, Instant)>,
-    last_tooltip_update: Instant,
+    last_tooltip_update: Option<Instant>,
     force_quit: bool,
 
     screenshot_path: Option<String>,
@@ -95,7 +101,12 @@ impl MonoledApp {
             .unwrap_or(0);
 
         shared.main_hwnd.store(hwnd, Ordering::Relaxed);
-        apply_dwm_style(hwnd);
+        if start_minimized {
+            park_hwnd_offscreen(hwnd);
+        } else {
+            position_hwnd_on_cursor_monitor(hwnd);
+            apply_dwm_style(hwnd);
+        }
 
         let cmd_tx = spawn_engine(shared.clone(), cc.egui_ctx.clone());
         spawn_hooks(shared.clone(), cmd_tx.clone(), cc.egui_ctx.clone());
@@ -111,6 +122,25 @@ impl MonoledApp {
         } else {
             None
         };
+        let updater = if screenshot_path.is_none() {
+            let sh_en = shared.clone();
+            let sh_stop = shared.clone();
+            let sh_vis = shared.clone();
+            let ctx_u = cc.egui_ctx.clone();
+            UpdaterHandle::spawn(
+                "panicattack123123/monoled",
+                env!("CARGO_PKG_VERSION"),
+                move || sh_en.settings.lock().map(|s| s.check_updates).unwrap_or(true),
+                move || sh_stop.stop.load(Ordering::Relaxed),
+                move || {
+                    if sh_vis.visible.load(Ordering::Relaxed) {
+                        ctx_u.request_repaint();
+                    }
+                },
+            )
+        } else {
+            UpdaterHandle::disabled("panicattack123123/monoled", env!("CARGO_PKG_VERSION"))
+        };
         let autostart_cached = is_autostart_enabled();
 
         let guard = Arc::new(instance_guard);
@@ -122,17 +152,12 @@ impl MonoledApp {
                 while !sh.stop.load(Ordering::Relaxed) {
                     if g.wait_show_requested(200) {
                         sh.visible.store(true, Ordering::Relaxed);
-                        let pinned = sh.pinned.load(Ordering::Relaxed);
-                        show_hwnd_on_cursor_monitor(hwnd, pinned);
                         sh.push_event(UiEvent::ShowPopup);
+                        wake_hidden_hwnd(hwnd);
                         ctx.request_repaint();
                     }
                 }
             });
-        }
-
-        if start_minimized {
-            hide_hwnd(hwnd);
         }
 
         spawn_hidden_poll_guard(
@@ -154,12 +179,16 @@ impl MonoledApp {
             cmd_tx,
             _instance_guard: guard,
             tray,
+            updater,
             hwnd,
             tab: Tab::Light,
-            dwm_applied: true,
+            dwm_applied: !start_minimized,
             shown_at: Instant::now(),
-            startup_stage: if start_minimized { 2 } else { 0 },
+            startup_stage: 0,
             hide_after_first_frame: start_minimized,
+            was_visible: !start_minimized,
+            pending_reveal: false,
+            repaint_burst: 2,
             wheel_tex,
             hex_buf: format!("#{:02X}{:02X}{:02X}", init_rgb.0, init_rgb.1, init_rgb.2),
             hex_synced_rgb: init_rgb,
@@ -168,7 +197,7 @@ impl MonoledApp {
             rename_buf: String::new(),
             autostart_cached,
             status_toast: None,
-            last_tooltip_update: Instant::now() - Duration::from_secs(20),
+            last_tooltip_update: None,
             force_quit: false,
             screenshot_path,
             screenshot_wait_ble,
@@ -194,22 +223,41 @@ impl MonoledApp {
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
         self.shared.visible.store(show, Ordering::Relaxed);
         if show {
-            let pinned = self.shared.pinned.load(Ordering::Relaxed);
-            show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-            self.shown_at = Instant::now();
-            self.dwm_applied = false;
-            ctx.request_repaint();
+            if !self.was_visible {
+                self.was_visible = true;
+                self.pending_reveal = true;
+                self.shown_at = Instant::now();
+                self.dwm_applied = false;
+                ctx.request_repaint();
+            } else {
+                let pinned = self.shared.pinned.load(Ordering::Relaxed);
+                show_hwnd_on_cursor_monitor(self.hwnd, pinned);
+                apply_dwm_style(self.hwnd);
+                self.shown_at = Instant::now();
+                self.dwm_applied = true;
+                self.repaint_burst = 2;
+                ctx.request_repaint();
+            }
         } else {
+            self.was_visible = false;
+            self.pending_reveal = false;
+            self.repaint_burst = 0;
             hide_hwnd(self.hwnd);
         }
     }
 
     fn quit_app(&mut self, ctx: &egui::Context) {
         self.force_quit = true;
-        self.shared.stop.store(true, Ordering::Relaxed);
         let _ = self.cmd_tx.send(LedCmd::Shutdown);
+        self.shared.stop.store(true, Ordering::Relaxed);
         shutdown_hooks(&self.shared);
         if self.screenshot_path.is_none() {
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            while !self.shared.ble_shutdown_done.load(Ordering::Acquire)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
             self.shared.save_now();
         }
         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -247,8 +295,12 @@ impl MonoledApp {
             }
         }
 
-        if self.last_tooltip_update.elapsed() >= Duration::from_secs(2) {
-            self.last_tooltip_update = Instant::now();
+        if self
+            .last_tooltip_update
+            .map(|t| t.elapsed() >= Duration::from_secs(2))
+            .unwrap_or(true)
+        {
+            self.last_tooltip_update = Some(Instant::now());
             if let Some(ref tray) = self.tray {
                 let (lang, power, br, mode) = self
                     .shared
@@ -421,6 +473,29 @@ impl MonoledApp {
                             set_hwnd_topmost(self.hwnd, next);
                         }
 
+                        // Quiet Option B update badge (zero popups)
+                        let upd = self.updater.snapshot();
+                        if let Some(info) = upd.info {
+                            if info.is_newer && info.latest_tag != settings.skipped_update_tag {
+                                let upd_btn = egui::Button::new(
+                                    RichText::new(format!("↑ {}", info.latest_tag))
+                                        .font(FontId::new(10.5, FontFamily::Monospace))
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .fill(BG_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(0.0, 26.0));
+                                let resp = ui.add(upd_btn).on_hover_text(lang.pick(
+                                    "Доступно обновление на GitHub Releases — открыть",
+                                    "New release available on GitHub — click to open",
+                                ));
+                                if resp.clicked() {
+                                    open_url(&info.release_url);
+                                }
+                            }
+                        }
+
                         // Remaining header drag handle
                         let avail = ui.available_size();
                         if avail.x > 16.0 {
@@ -445,57 +520,69 @@ impl MonoledApp {
         let lang = settings.lang;
         let st = &settings.state;
 
-        // First-run onboarding banner if no strips saved yet (clean for GitHub buddy!)
-        if settings.devices.is_empty() {
-            mono_card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(lang.pick(
-                                "ЛЕНТА ЕЩЁ НЕ ПОДКЛЮЧЕНА",
-                                "NO LED STRIP PAIRED YET",
-                            ))
-                            .font(FontId::new(10.5, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
-                        );
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(lang.pick(
-                                "Нажми «Сканировать», чтобы найти ELK-BLEDOM / Lotus Lantern поблизости.",
-                                "Click Scan to discover nearby ELK-BLEDOM / Lotus Lantern strips over Bluetooth LE.",
-                            ))
-                            .font(FontId::new(12.5, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
-                        );
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // First-run onboarding banner if no strips saved yet (clean for GitHub buddy!)
+                if settings.devices.is_empty() {
+                    mono_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let text_w = (ui.available_width() - 155.0).max(180.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(text_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(lang.pick(
+                                            "ЛЕНТА ЕЩЁ НЕ ПОДКЛЮЧЕНА",
+                                            "NO LED STRIP PAIRED YET",
+                                        ))
+                                        .font(FontId::new(10.5, FontFamily::Monospace))
+                                        .color(TEXT_MUTED),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(lang.pick(
+                                                "Нажми «Сканировать», чтобы найти ELK-BLEDOM / Lotus Lantern поблизости.",
+                                                "Click Scan to discover nearby ELK-BLEDOM / Lotus Lantern strips over Bluetooth LE.",
+                                            ))
+                                            .font(FontId::new(12.5, FontFamily::Proportional))
+                                            .color(TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if primary_pill_btn(
+                                    ui,
+                                    lang.pick("Сканировать BLE", "Scan Bluetooth"),
+                                    !snap.scanning,
+                                ) {
+                                    self.tab = Tab::Devices;
+                                    let _ = self.cmd_tx.send(LedCmd::ScanBle);
+                                }
+                            });
+                        });
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_pill_btn(
-                            ui,
-                            lang.pick("Сканировать BLE", "Scan Bluetooth"),
-                            !snap.scanning,
-                        ) {
-                            self.tab = Tab::Devices;
-                            let _ = self.cmd_tx.send(LedCmd::ScanBle);
-                        }
-                    });
-                });
-            });
-            ui.add_space(10.0);
-        }
+                    ui.add_space(10.0);
+                }
 
-        // Sync HEX input text when external state changes color
-        let cur_rgb = (st.r, st.g, st.b);
-        if cur_rgb != self.hex_synced_rgb {
-            self.hex_buf = format!("#{:02X}{:02X}{:02X}", st.r, st.g, st.b);
-            self.hex_synced_rgb = cur_rgb;
-        }
+                // Sync HEX input text when external state changes color
+                let cur_rgb = (st.r, st.g, st.b);
+                if cur_rgb != self.hex_synced_rgb {
+                    self.hex_buf = format!("#{:02X}{:02X}{:02X}", st.r, st.g, st.b);
+                    self.hex_synced_rgb = cur_rgb;
+                }
 
-        let total_w = ui.available_width();
-        let left_w = 248.0_f32;
-        let gap = 12.0_f32;
-        let right_w = (total_w - left_w - gap).max(320.0);
+                let total_w = ui.available_width();
+                let left_w = 248.0_f32;
+                let gap = 12.0_f32;
+                let right_w =
+                    (total_w - left_w - gap - 2.0 * ui.spacing().item_spacing.x).max(320.0);
 
-        ui.horizontal_top(|ui| {
+                ui.horizontal_top(|ui| {
             // LEFT COLUMN: Color Wheel + HEX/RGB
             ui.allocate_ui_with_layout(
                 Vec2::new(left_w, ui.available_height()),
@@ -561,15 +648,17 @@ impl MonoledApp {
                                     .desired_width(ui.available_width() - 4.0)
                                     .margin(Margin::symmetric(8.0, 5.0)),
                             );
-                            if resp.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                            if resp.lost_focus() {
                                 if let Some((r, g, b)) = parse_hex_color(&self.hex_buf) {
-                                    self.hex_synced_rgb = (r, g, b);
-                                    let _ = self.cmd_tx.send(LedCmd::SetColor {
-                                        r,
-                                        g,
-                                        b,
-                                        stream: false,
-                                    });
+                                    if (r, g, b) != (st.r, st.g, st.b) {
+                                        self.hex_synced_rgb = (r, g, b);
+                                        let _ = self.cmd_tx.send(LedCmd::SetColor {
+                                            r,
+                                            g,
+                                            b,
+                                            stream: false,
+                                        });
+                                    }
                                 }
                             }
                         });
@@ -581,37 +670,44 @@ impl MonoledApp {
                         let mut g_v = st.g;
                         let mut b_v = st.b;
                         let mut rgb_changed = false;
-                        ui.columns(3, |cols| {
-                            for (idx, (lbl, val)) in
-                                [("R", &mut r_v), ("G", &mut g_v), ("B", &mut b_v)]
-                                    .into_iter()
-                                    .enumerate()
-                            {
-                                Frame::none()
-                                    .fill(BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .rounding(Rounding::same(6.0))
-                                    .inner_margin(Margin::symmetric(6.0, 4.0))
-                                    .show(&mut cols[idx], |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(lbl)
-                                                    .font(FontId::new(10.5, FontFamily::Monospace))
-                                                    .color(TEXT_MUTED),
-                                            );
-                                            if ui
-                                                .add(
-                                                    egui::DragValue::new(val)
-                                                        .range(0..=255)
-                                                        .speed(1.0),
-                                                )
-                                                .changed()
-                                            {
-                                                rgb_changed = true;
-                                            }
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().interact_size.x = 28.0;
+                            ui.columns(3, |cols| {
+                                for (idx, (lbl, val)) in
+                                    [("R", &mut r_v), ("G", &mut g_v), ("B", &mut b_v)]
+                                        .into_iter()
+                                        .enumerate()
+                                {
+                                    Frame::none()
+                                        .fill(BG_SURFACE)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .rounding(Rounding::same(6.0))
+                                        .inner_margin(Margin::symmetric(5.0, 4.0))
+                                        .show(&mut cols[idx], |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(lbl)
+                                                        .font(FontId::new(
+                                                            10.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(val)
+                                                            .range(0..=255)
+                                                            .speed(1.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    rgb_changed = true;
+                                                }
+                                            });
                                         });
-                                    });
-                            }
+                                }
+                            });
                         });
                         if rgb_changed {
                             let _ = self.cmd_tx.send(LedCmd::SetColor {
@@ -845,7 +941,8 @@ impl MonoledApp {
                                             && st.r == p.r
                                             && st.g == p.g
                                             && st.b == p.b;
-                                        let resp = Frame::none()
+                                        let mut apply_clicked = false;
+                                        Frame::none()
                                             .fill(BG_SURFACE)
                                             .stroke(Stroke::new(
                                                 1.0_f32,
@@ -856,24 +953,42 @@ impl MonoledApp {
                                             .show(&mut cols[c_idx], |ui| {
                                                 ui.set_width(ui.available_width());
                                                 ui.horizontal(|ui| {
-                                                    let (dr, _) = ui.allocate_exact_size(
+                                                    let (dr, dr_resp) = ui.allocate_exact_size(
                                                         Vec2::splat(11.0),
-                                                        Sense::hover(),
+                                                        Sense::click(),
                                                     );
                                                     ui.painter().circle_filled(dr.center(), 5.0, col);
+                                                    if dr_resp.clicked() {
+                                                        apply_clicked = true;
+                                                    }
 
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&p.name)
-                                                                .font(FontId::new(
-                                                                    11.5,
-                                                                    FontFamily::Proportional,
-                                                                ))
-                                                                .color(TEXT_PRIMARY),
+                                                    let lbl_w = (ui.available_width()
+                                                        - if p.builtin { 0.0 } else { 20.0 })
+                                                    .max(20.0);
+                                                    let lbl_resp = ui
+                                                        .allocate_ui_with_layout(
+                                                            Vec2::new(lbl_w, 16.0),
+                                                            Layout::left_to_right(Align::Center),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(&p.name)
+                                                                            .font(FontId::new(
+                                                                                11.5,
+                                                                                FontFamily::Proportional,
+                                                                            ))
+                                                                            .color(TEXT_PRIMARY),
+                                                                    )
+                                                                    .truncate()
+                                                                    .selectable(false),
+                                                                )
+                                                            },
                                                         )
-                                                        .truncate()
-                                                        .selectable(false),
-                                                    );
+                                                        .response
+                                                        .interact(Sense::click());
+                                                    if lbl_resp.clicked() {
+                                                        apply_clicked = true;
+                                                    }
 
                                                     if !p.builtin {
                                                         ui.with_layout(
@@ -896,10 +1011,8 @@ impl MonoledApp {
                                                         );
                                                     }
                                                 });
-                                            })
-                                            .response
-                                            .interact(Sense::click());
-                                        if resp.clicked() && delete_id.is_none() {
+                                            });
+                                        if apply_clicked && delete_id.is_none() {
                                             let _ = self.cmd_tx.send(LedCmd::ApplyPreset {
                                                 r: p.r,
                                                 g: p.g,
@@ -923,6 +1036,7 @@ impl MonoledApp {
                 },
             );
         });
+            });
     }
 
     // =========================================================================
@@ -937,21 +1051,29 @@ impl MonoledApp {
             // Smooth Software Animations
             mono_card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(lang.pick("ПЛАВНЫЕ АНИМАЦИИ", "SMOOTH ANIMATIONS"))
-                                .font(FontId::new(10.5, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
-                        );
-                        ui.label(
-                            RichText::new(lang.pick(
-                                "Работают поверх живого Bluetooth-канала — без ступенек",
-                                "Streamed live over BLE for silky transitions",
-                            ))
-                            .font(FontId::new(11.5, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
-                        );
-                    });
+                    let left_w = (ui.available_width() - 255.0).max(200.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.label(
+                                RichText::new(lang.pick("ПЛАВНЫЕ АНИМАЦИИ", "SMOOTH ANIMATIONS"))
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(lang.pick(
+                                        "Работают поверх живого Bluetooth-канала — без ступенек",
+                                        "Streamed live over BLE for silky transitions",
+                                    ))
+                                    .font(FontId::new(11.5, FontFamily::Proportional))
+                                    .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{}%", st.sw_speed))
@@ -1024,24 +1146,32 @@ impl MonoledApp {
             // Built-in Lotus Lantern Hardware Modes
             mono_card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(lang.pick(
-                                "ВСТРОЕННЫЕ РЕЖИМЫ КОНТРОЛЛЕРА (LOTUS LANTERN)",
-                                "HARDWARE CONTROLLER MODES (LOTUS LANTERN)",
-                            ))
-                            .font(FontId::new(10.5, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
-                        );
-                        ui.label(
-                            RichText::new(lang.pick(
-                                "Работают автономно в чипе ленты — даже при выключенном ПК",
-                                "Executed on the strip controller itself — runs even when PC is off",
-                            ))
-                            .font(FontId::new(11.5, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
-                        );
-                    });
+                    let left_w = (ui.available_width() - 255.0).max(200.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.label(
+                                RichText::new(lang.pick(
+                                    "ВСТРОЕННЫЕ РЕЖИМЫ КОНТРОЛЛЕРА (LOTUS LANTERN)",
+                                    "HARDWARE CONTROLLER MODES (LOTUS LANTERN)",
+                                ))
+                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(lang.pick(
+                                        "Работают автономно в чипе ленты — даже при выключенном ПК",
+                                        "Executed on the strip controller itself — runs even when PC is off",
+                                    ))
+                                    .font(FontId::new(11.5, FontFamily::Proportional))
+                                    .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{}%", st.hw_speed))
@@ -1138,28 +1268,36 @@ impl MonoledApp {
                     );
 
                     ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(lang.pick(
-                                    "AMBILIGHT · СИНХРОНИЗАЦИЯ С ЭКРАНОМ",
-                                    "AMBILIGHT · SCREEN SYNC",
-                                ))
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_PRIMARY)
-                                .strong(),
+                    let hdr_w = (ui.available_width() - 120.0).max(180.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(hdr_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(lang.pick(
+                                        "AMBILIGHT · СИНХРОНИЗАЦИЯ С ЭКРАНОМ",
+                                        "AMBILIGHT · SCREEN SYNC",
+                                    ))
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(TEXT_PRIMARY)
+                                    .strong(),
+                                );
+                                mini_tag(ui, "Ctrl+Alt+E");
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(lang.pick(
+                                        "Нативный GDI-захват (<0.5 мс/кадр, 0 просадок FPS) с зонами и LED-гаммой",
+                                        "Native GDI capture (<0.5 ms/frame, zero FPS drop) with zones & LED gamma",
+                                    ))
+                                    .font(FontId::new(11.5, FontFamily::Proportional))
+                                    .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
                             );
-                            mini_tag(ui, "Ctrl+Alt+E");
-                        });
-                        ui.label(
-                            RichText::new(lang.pick(
-                                "Нативный GDI-захват (<0.5 мс/кадр, 0 просадок FPS) с зонами и LED-гаммой",
-                                "Native GDI capture (<0.5 ms/frame, zero FPS drop) with zones & LED gamma",
-                            ))
-                            .font(FontId::new(11.5, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
-                        );
-                    });
+                        },
+                    );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let txt = if ambi_on {
@@ -1246,70 +1384,86 @@ impl MonoledApp {
 
                 ui.add_space(10.0);
 
-                // Sliders 2x2 + Dark floor
-                ui.columns(2, |cols| {
-                    // FPS
-                    let mut fps_f = (ambi.fps as f32 - 4.0) / 20.0;
-                    if labeled_mono_slider(
-                        &mut cols[0],
-                        lang.pick("Частота (FPS)", "Refresh Rate (FPS)"),
-                        &format!("{} Hz", ambi.fps),
-                        &mut fps_f,
-                    ) {
-                        ambi.fps = (4.0 + fps_f * 20.0).round().clamp(4.0, 24.0) as u8;
-                        ambi_changed = true;
-                    }
-                    cols[0].add_space(6.0);
+                // Sliders 2-column with clean center gutter
+                let col_gap = 20.0_f32;
+                let col_w = ((ui.available_width() - col_gap - 2.0 * ui.spacing().item_spacing.x) * 0.5).max(160.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            // FPS
+                            let mut fps_f = (ambi.fps as f32 - 4.0) / 20.0;
+                            if labeled_mono_slider(
+                                ui,
+                                lang.pick("Частота (FPS)", "Refresh Rate (FPS)"),
+                                &format!("{} Hz", ambi.fps),
+                                &mut fps_f,
+                            ) {
+                                ambi.fps = (4.0 + fps_f * 20.0).round().clamp(4.0, 24.0) as u8;
+                                ambi_changed = true;
+                            }
+                            ui.add_space(6.0);
 
-                    // Saturation
-                    let mut sat_f = (ambi.saturation_boost - 0.8) / 1.4;
-                    if labeled_mono_slider(
-                        &mut cols[0],
-                        lang.pick("Насыщенность", "Saturation Boost"),
-                        &format!("{:.2}x", ambi.saturation_boost),
-                        &mut sat_f,
-                    ) {
-                        ambi.saturation_boost = (0.8 + sat_f * 1.4).clamp(0.8, 2.2);
-                        ambi_changed = true;
-                    }
-                    cols[0].add_space(6.0);
+                            // Saturation
+                            let mut sat_f = (ambi.saturation_boost - 0.8) / 1.4;
+                            if labeled_mono_slider(
+                                ui,
+                                lang.pick("Насыщенность", "Saturation Boost"),
+                                &format!("{:.2}x", ambi.saturation_boost),
+                                &mut sat_f,
+                            ) {
+                                ambi.saturation_boost = (0.8 + sat_f * 1.4).clamp(0.8, 2.2);
+                                ambi_changed = true;
+                            }
+                            ui.add_space(6.0);
 
-                    // Dark floor
-                    let mut min_f = ambi.min_brightness as f32 / 50.0;
-                    if labeled_mono_slider(
-                        &mut cols[0],
-                        lang.pick("Мин. яркость в темноте", "Dark Scene Floor"),
-                        &format!("{}%", ambi.min_brightness),
-                        &mut min_f,
-                    ) {
-                        ambi.min_brightness = (min_f * 50.0).round().clamp(0.0, 50.0) as u8;
-                        ambi_changed = true;
-                    }
+                            // Dark floor
+                            let mut min_f = ambi.min_brightness as f32 / 50.0;
+                            if labeled_mono_slider(
+                                ui,
+                                lang.pick("Мин. яркость в темноте", "Dark Scene Floor"),
+                                &format!("{}%", ambi.min_brightness),
+                                &mut min_f,
+                            ) {
+                                ambi.min_brightness = (min_f * 50.0).round().clamp(0.0, 50.0) as u8;
+                                ambi_changed = true;
+                            }
+                        },
+                    );
 
-                    // Smoothing
-                    let mut sm_f = (ambi.smoothing - 0.05) / 0.83;
-                    if labeled_mono_slider(
-                        &mut cols[1],
-                        lang.pick("Плавность переходов", "Transition Smoothing"),
-                        &format!("{}%", (ambi.smoothing * 100.0).round() as u32),
-                        &mut sm_f,
-                    ) {
-                        ambi.smoothing = (0.05 + sm_f * 0.83).clamp(0.05, 0.88);
-                        ambi_changed = true;
-                    }
-                    cols[1].add_space(6.0);
+                    ui.add_space(col_gap);
 
-                    // LED Gamma
-                    let mut gm_f = (ambi.gamma - 0.6) / 1.6;
-                    if labeled_mono_slider(
-                        &mut cols[1],
-                        lang.pick("Гамма LED (точность цвета)", "LED Gamma Correction"),
-                        &format!("{:.2}", ambi.gamma),
-                        &mut gm_f,
-                    ) {
-                        ambi.gamma = (0.6 + gm_f * 1.6).clamp(0.6, 2.2);
-                        ambi_changed = true;
-                    }
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            // Smoothing
+                            let mut sm_f = (ambi.smoothing - 0.05) / 0.83;
+                            if labeled_mono_slider(
+                                ui,
+                                lang.pick("Плавность переходов", "Transition Smoothing"),
+                                &format!("{}%", (ambi.smoothing * 100.0).round() as u32),
+                                &mut sm_f,
+                            ) {
+                                ambi.smoothing = (0.05 + sm_f * 0.83).clamp(0.05, 0.88);
+                                ambi_changed = true;
+                            }
+                            ui.add_space(6.0);
+
+                            // LED Gamma
+                            let mut gm_f = (ambi.gamma - 0.6) / 1.6;
+                            if labeled_mono_slider(
+                                ui,
+                                lang.pick("Гамма LED (точность цвета)", "LED Gamma Correction"),
+                                &format!("{:.2}", ambi.gamma),
+                                &mut gm_f,
+                            ) {
+                                ambi.gamma = (0.6 + gm_f * 1.6).clamp(0.6, 2.2);
+                                ambi_changed = true;
+                            }
+                        },
+                    );
                 });
 
                 if ambi_changed {
@@ -1329,31 +1483,39 @@ impl MonoledApp {
                     draw_mono_audio_bars(ui, &snap.audio, music_on);
 
                     ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(lang.pick(
-                                    "ЦВЕТОМУЗЫКА · WASAPI LOOPBACK FFT",
-                                    "MUSIC SYNC · WASAPI LOOPBACK FFT",
-                                ))
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_PRIMARY)
-                                .strong(),
+                    let hdr_w = (ui.available_width() - 120.0).max(180.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(hdr_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(lang.pick(
+                                        "ЦВЕТОМУЗЫКА · WASAPI LOOPBACK FFT",
+                                        "MUSIC SYNC · WASAPI LOOPBACK FFT",
+                                    ))
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(TEXT_PRIMARY)
+                                    .strong(),
+                                );
+                                mini_tag(ui, "Ctrl+Alt+B");
+                                if music_on && !snap.audio_device_name.is_empty() {
+                                    mini_tag(ui, if snap.audio.is_fft { "FFT" } else { "PEAK" });
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(lang.pick(
+                                        "Захват системного звука без микрофона с автоподстройкой громкости (AGC) и переподхватом вывода",
+                                        "System audio loopback (no mic) with 1024-pt FFT, auto-gain (AGC) & auto device tracking",
+                                    ))
+                                    .font(FontId::new(11.5, FontFamily::Proportional))
+                                    .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
                             );
-                            mini_tag(ui, "Ctrl+Alt+B");
-                            if music_on && !snap.audio_device_name.is_empty() {
-                                mini_tag(ui, if snap.audio.is_fft { "FFT" } else { "PEAK" });
-                            }
-                        });
-                        ui.label(
-                            RichText::new(lang.pick(
-                                "Захват системного звука без микрофона с автоподстройкой громкости (AGC) и переподхватом вывода",
-                                "System audio loopback (no mic) with 1024-pt FFT, auto-gain (AGC) & auto device tracking",
-                            ))
-                            .font(FontId::new(11.5, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
-                        );
-                    });
+                        },
+                    );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let txt = if music_on {
@@ -1398,52 +1560,80 @@ impl MonoledApp {
 
                 ui.add_space(10.0);
 
-                ui.columns(2, |cols| {
-                    let mut sens_f = (mcfg.sensitivity - 0.4) / 2.6;
-                    if labeled_mono_slider(
-                        &mut cols[0],
-                        lang.pick("Чувствительность", "Sensitivity"),
-                        &format!("{:.2}x", mcfg.sensitivity),
-                        &mut sens_f,
-                    ) {
-                        mcfg.sensitivity = (0.4 + sens_f * 2.6).clamp(0.4, 3.0);
-                        m_changed = true;
-                    }
-                    cols[0].add_space(6.0);
+                let m_col_gap = 20.0_f32;
+                let m_col_w = ((ui.available_width() - m_col_gap - 2.0 * ui.spacing().item_spacing.x) * 0.5).max(160.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(m_col_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            let mut fps_f = (mcfg.fps as f32 - 4.0) / 20.0;
+                            if labeled_mono_slider(
+                                ui,
+                                lang.pick("Частота (FPS)", "Refresh Rate (FPS)"),
+                                &format!("{} Hz", mcfg.fps),
+                                &mut fps_f,
+                            ) {
+                                mcfg.fps = (4.0 + fps_f * 20.0).round().clamp(4.0, 24.0) as u8;
+                                m_changed = true;
+                            }
+                            ui.add_space(6.0);
 
-                    let mut atk_f = (mcfg.attack - 0.35) / 0.63;
-                    if labeled_mono_slider(
-                        &mut cols[0],
-                        lang.pick("Атака (резкость удара)", "Beat Attack"),
-                        &format!("{}%", (mcfg.attack * 100.0).round() as u32),
-                        &mut atk_f,
-                    ) {
-                        mcfg.attack = (0.35 + atk_f * 0.63).clamp(0.35, 0.98);
-                        m_changed = true;
-                    }
+                            let mut sens_f = (mcfg.sensitivity - 0.4) / 2.6;
+                            if labeled_mono_slider(
+                                ui,
+                                lang.pick("Чувствительность", "Sensitivity"),
+                                &format!("{:.2}x", mcfg.sensitivity),
+                                &mut sens_f,
+                            ) {
+                                mcfg.sensitivity = (0.4 + sens_f * 2.6).clamp(0.4, 3.0);
+                                m_changed = true;
+                            }
+                            ui.add_space(6.0);
 
-                    let mut rel_f = (mcfg.release - 0.10) / 0.75;
-                    if labeled_mono_slider(
-                        &mut cols[1],
-                        lang.pick("Плавность спада", "Decay Smoothing"),
-                        &format!("{}%", (mcfg.release * 100.0).round() as u32),
-                        &mut rel_f,
-                    ) {
-                        mcfg.release = (0.10 + rel_f * 0.75).clamp(0.10, 0.85);
-                        m_changed = true;
-                    }
-                    cols[1].add_space(6.0);
+                            let mut atk_f = (mcfg.attack - 0.35) / 0.63;
+                            if labeled_mono_slider(
+                                ui,
+                                lang.pick("Атака (резкость удара)", "Beat Attack"),
+                                &format!("{}%", (mcfg.attack * 100.0).round() as u32),
+                                &mut atk_f,
+                            ) {
+                                mcfg.attack = (0.35 + atk_f * 0.63).clamp(0.35, 0.98);
+                                m_changed = true;
+                            }
+                        },
+                    );
 
-                    let mut min_f = mcfg.min_brightness as f32 / 45.0;
-                    if labeled_mono_slider(
-                        &mut cols[1],
-                        lang.pick("Фон в тишине", "Silence Floor"),
-                        &format!("{}%", mcfg.min_brightness),
-                        &mut min_f,
-                    ) {
-                        mcfg.min_brightness = (min_f * 45.0).round().clamp(0.0, 45.0) as u8;
-                        m_changed = true;
-                    }
+                    ui.add_space(m_col_gap);
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(m_col_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            let mut rel_f = (mcfg.release - 0.10) / 0.75;
+                            if labeled_mono_slider(
+                                ui,
+                                lang.pick("Плавность спада", "Decay Smoothing"),
+                                &format!("{}%", (mcfg.release * 100.0).round() as u32),
+                                &mut rel_f,
+                            ) {
+                                mcfg.release = (0.10 + rel_f * 0.75).clamp(0.10, 0.85);
+                                m_changed = true;
+                            }
+                            ui.add_space(6.0);
+
+                            let mut min_f = mcfg.min_brightness as f32 / 45.0;
+                            if labeled_mono_slider(
+                                ui,
+                                lang.pick("Фон в тишине", "Silence Floor"),
+                                &format!("{}%", mcfg.min_brightness),
+                                &mut min_f,
+                            ) {
+                                mcfg.min_brightness = (min_f * 45.0).round().clamp(0.0, 45.0) as u8;
+                                m_changed = true;
+                            }
+                        },
+                    );
                 });
 
                 if m_changed {
@@ -1467,21 +1657,29 @@ impl MonoledApp {
             // Saved Devices Card
             mono_card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(lang.pick("СОХРАНЁННЫЕ ЛЕНТЫ", "SAVED STRIPS"))
-                                .font(FontId::new(10.5, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
-                        );
-                        ui.label(
-                            RichText::new(lang.pick(
-                                "Подключается только к включённым здесь устройствам — чужие ленты не трогает",
-                                "Only connects to enabled strips here — ignores other strips nearby",
-                            ))
-                            .font(FontId::new(11.5, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
-                        );
-                    });
+                    let left_w = (ui.available_width() - 285.0).max(180.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.label(
+                                RichText::new(lang.pick("СОХРАНЁННЫЕ ЛЕНТЫ", "SAVED STRIPS"))
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(lang.pick(
+                                        "Подключается только к включённым здесь устройствам — чужие ленты не трогает",
+                                        "Only connects to enabled strips here — ignores other strips nearby",
+                                    ))
+                                    .font(FontId::new(11.5, FontFamily::Proportional))
+                                    .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let scan_lbl = if snap.scanning {
@@ -1914,6 +2112,7 @@ impl MonoledApp {
                 let mut s_blur = settings.auto_hide_on_blur;
                 let mut s_quit_off = settings.turn_off_on_quit;
                 let mut s_hk = settings.hotkeys_enabled;
+                let mut s_upd = settings.check_updates;
                 let mut changed = false;
 
                 setting_toggle_row(
@@ -1972,6 +2171,20 @@ impl MonoledApp {
                     },
                 );
 
+                setting_toggle_row(
+                    ui,
+                    lang.pick("Тихая проверка обновлений", "Silent update check"),
+                    lang.pick(
+                        "Без всплывающих окон — показывает аккуратный бейдж в шапке при выходе нового релиза",
+                        "No popups — shows a subtle top-bar badge when a newer GitHub release is available",
+                    ),
+                    s_upd,
+                    |v| {
+                        s_upd = v;
+                        changed = true;
+                    },
+                );
+
                 if changed {
                     let hk_changed = s_hk != settings.hotkeys_enabled;
                     if let Ok(mut s) = self.shared.settings.lock() {
@@ -1979,12 +2192,92 @@ impl MonoledApp {
                         s.auto_hide_on_blur = s_blur;
                         s.turn_off_on_quit = s_quit_off;
                         s.hotkeys_enabled = s_hk;
+                        s.check_updates = s_upd;
                         s.save();
                     }
                     if hk_changed {
                         reload_hotkeys(&self.shared);
                     }
                 }
+
+                // Inline update status & manual check row
+                let upd = self.updater.snapshot();
+                ui.add_space(4.0);
+                Frame::none()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let status_txt = if upd.checking {
+                                lang.pick("Проверка GitHub Releases…", "Checking GitHub Releases…")
+                                    .to_string()
+                            } else if let Some(ref info) = upd.info {
+                                if info.is_newer {
+                                    format!(
+                                        "{} {} (текущая v{})",
+                                        lang.pick("Доступен релиз", "Release available"),
+                                        info.latest_tag,
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                } else {
+                                    format!(
+                                        "v{} · {}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        lang.pick("актуальная версия", "up to date")
+                                    )
+                                }
+                            } else if upd.last_error.is_some() {
+                                lang.pick(
+                                    "Не удалось проверить обновления",
+                                    "Could not reach GitHub",
+                                )
+                                .to_string()
+                            } else {
+                                format!("v{}", env!("CARGO_PKG_VERSION"))
+                            };
+                            ui.label(
+                                RichText::new(status_txt)
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ghost_btn(
+                                    ui,
+                                    lang.pick("Проверить", "Check now"),
+                                    !upd.checking,
+                                ) {
+                                    self.updater.check_now();
+                                }
+                                if let Some(ref info) = upd.info {
+                                    if info.is_newer {
+                                        if primary_pill_btn(
+                                            ui,
+                                            lang.pick("Открыть релиз", "Open release"),
+                                            true,
+                                        ) {
+                                            open_url(&info.release_url);
+                                        }
+                                        let skipped =
+                                            info.latest_tag == settings.skipped_update_tag;
+                                        if !skipped
+                                            && ghost_btn(
+                                                ui,
+                                                lang.pick("Скрыть", "Skip"),
+                                                true,
+                                            )
+                                        {
+                                            if let Ok(mut s) = self.shared.settings.lock() {
+                                                s.skipped_update_tag = info.latest_tag.clone();
+                                                s.save();
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    });
             });
 
             ui.add_space(12.0);
@@ -2071,13 +2364,24 @@ impl MonoledApp {
             // Footer actions
             mono_card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · v0.1.1",
-                            LedSettings::data_dir().display()
-                        ))
-                        .font(FontId::new(11.0, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                    let path_w = (ui.available_width() - 255.0).max(160.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(path_w, 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} · v{}",
+                                        LedSettings::data_dir().display(),
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let quit_ctx = ui.ctx().clone();
@@ -2158,6 +2462,10 @@ impl MonoledApp {
 }
 
 impl eframe::App for MonoledApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        BG_CANVAS.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events_and_tray(ctx);
 
@@ -2203,27 +2511,66 @@ impl eframe::App for MonoledApp {
         let mut is_vis = self.shared.visible.load(Ordering::Relaxed);
         let is_pinned = self.shared.pinned.load(Ordering::Relaxed);
 
-        if self.startup_stage == 0 {
-            self.startup_stage = 1;
-            ctx.request_repaint();
-        } else if self.startup_stage == 1 {
-            self.startup_stage = 2;
-            if self.hide_after_first_frame {
-                self.set_visible(ctx, false);
-                is_vis = false;
-            } else {
-                show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
+        // Detect visibility transition triggered from tray/hotkey/single-instance thread:
+        // render 1 fresh UI frame while still hidden, then reveal on the very next frame so
+        // DWM never flashes a stale/black OpenGL back-buffer.
+        if self.startup_stage >= 2 {
+            if is_vis && !self.was_visible {
+                self.was_visible = true;
+                self.pending_reveal = true;
                 self.shown_at = Instant::now();
                 self.dwm_applied = false;
+            } else if !is_vis && self.was_visible {
+                self.was_visible = false;
+                self.pending_reveal = false;
+                self.repaint_burst = 0;
+                hide_hwnd(self.hwnd);
+            } else if self.pending_reveal && is_vis {
+                self.pending_reveal = false;
+                show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
+                apply_dwm_style(self.hwnd);
+                self.shown_at = Instant::now();
+                self.dwm_applied = true;
+                self.repaint_burst = 3;
             }
         }
 
-        if is_vis && !self.dwm_applied {
+        // eframe 0.29 always calls window.set_visible(true) right after Frame 0.
+        // Always paint full UI on Frame 0 (even when --minimized, parked offscreen) so
+        // the GL swapchain is immediately valid and never solid black.
+        let mut force_render_frame = false;
+        if self.startup_stage == 0 {
+            force_render_frame = true;
+            if self.hide_after_first_frame {
+                // ViewportCommand::Visible(false) runs in handle_viewport_output right AFTER
+                // post_rendering() + swap_buffers(), hiding the offscreen window cleanly on Frame 0.
+                // Advance directly to stage 2 so a subsequent reopen is never re-hidden.
+                self.startup_stage = 2;
+                self.hide_after_first_frame = false;
+                self.was_visible = false;
+                self.shared.visible.store(false, Ordering::Relaxed);
+                is_vis = false;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            } else {
+                self.startup_stage = 1;
+                ctx.request_repaint();
+            }
+        } else if self.startup_stage == 1 {
+            self.startup_stage = 2;
+            show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
+            apply_dwm_style(self.hwnd);
+            self.shown_at = Instant::now();
+            self.dwm_applied = true;
+            self.was_visible = true;
+            self.repaint_burst = 2;
+        }
+
+        if is_vis && !self.pending_reveal && !self.dwm_applied {
             apply_dwm_style(self.hwnd);
             self.dwm_applied = true;
         }
 
-        if is_vis && self.screenshot_path.is_none() {
+        if is_vis && !self.pending_reveal && self.screenshot_path.is_none() {
             let auto_hide = self
                 .shared
                 .settings
@@ -2239,11 +2586,15 @@ impl eframe::App for MonoledApp {
             }
         }
 
-        if is_vis {
+        if is_vis && !self.pending_reveal {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.set_visible(ctx, false);
-                is_vis = false;
-            } else {
+                if self.renaming_addr.is_some() {
+                    self.renaming_addr = None;
+                } else if !ctx.wants_keyboard_input() {
+                    self.set_visible(ctx, false);
+                    is_vis = false;
+                }
+            } else if !ctx.wants_keyboard_input() {
                 ctx.input(|i| {
                     if i.modifiers.ctrl {
                         if i.key_pressed(Key::Num1) {
@@ -2263,7 +2614,7 @@ impl eframe::App for MonoledApp {
             handle_frameless_resize(ctx);
         }
 
-        if !is_vis {
+        if !is_vis && !force_render_frame {
             return;
         }
 
@@ -2304,36 +2655,51 @@ impl eframe::App for MonoledApp {
                 }
 
                 if let Some((ref msg, _)) = self.status_toast {
-                    let screen = ctx.screen_rect();
                     egui::Area::new(Id::new("monoled_toast"))
-                        .fixed_pos(egui::pos2(screen.right() - 250.0, screen.bottom() - 44.0))
+                        .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -14.0))
                         .show(ctx, |ui| {
                             Frame::none()
                                 .fill(TEXT_PRIMARY)
                                 .rounding(Rounding::same(7.0))
                                 .inner_margin(Margin::symmetric(12.0, 6.0))
                                 .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(msg)
-                                            .font(FontId::new(11.5, FontFamily::Proportional))
-                                            .color(BG_CANVAS),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(msg)
+                                                .font(FontId::new(11.5, FontFamily::Proportional))
+                                                .color(BG_CANVAS),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
                                     );
                                 });
                         });
                 }
             });
 
-        // Fast repaint during live animations/sync, calm refresh when idle
-        let live = settings.state.power
-            && matches!(
-                settings.state.mode,
-                LedMode::Ambilight | LedMode::Music | LedMode::SwEffect
-            );
-        ctx.request_repaint_after(Duration::from_millis(if live || snap.scanning {
-            45
-        } else {
-            250
-        }));
+        // Request next frame cleanly without repainting while hidden.
+        // Note: while pending_reveal is true, the Win32 window is still SW_HIDE, so
+        // winit's request_redraw() alone is dropped by Windows — wake_hidden_hwnd posts
+        // an explicit WM_PAINT so Frame N+1 is guaranteed to run and reveal the freshly painted UI.
+        if self.pending_reveal {
+            ctx.request_repaint();
+            wake_hidden_hwnd(self.hwnd);
+        } else if self.startup_stage < 2 {
+            ctx.request_repaint();
+        } else if self.repaint_burst > 0 {
+            self.repaint_burst -= 1;
+            ctx.request_repaint();
+        } else if is_vis && self.shared.visible.load(Ordering::Relaxed) {
+            let live = settings.state.power
+                && matches!(
+                    settings.state.mode,
+                    LedMode::Ambilight | LedMode::Music | LedMode::SwEffect
+                );
+            ctx.request_repaint_after(Duration::from_millis(if live || snap.scanning {
+                45
+            } else {
+                250
+            }));
+        }
     }
 }
 
@@ -2430,18 +2796,26 @@ fn setting_toggle_row(
     on_toggle: impl FnOnce(bool),
 ) {
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(title)
-                    .font(FontId::new(12.5, FontFamily::Proportional))
-                    .color(TEXT_PRIMARY),
-            );
-            ui.label(
-                RichText::new(desc)
-                    .font(FontId::new(11.0, FontFamily::Proportional))
-                    .color(TEXT_MUTED),
-            );
-        });
+        let text_w = (ui.available_width() - 64.0).max(180.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_w, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.label(
+                    RichText::new(title)
+                        .font(FontId::new(12.5, FontFamily::Proportional))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(desc)
+                            .font(FontId::new(11.0, FontFamily::Proportional))
+                            .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            },
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if pill_option(ui, if value { "ON" } else { "OFF" }, value) {
                 on_toggle(!value);
@@ -2488,7 +2862,7 @@ fn monochrome_slider(
         ui.allocate_exact_size(Vec2::new(width.max(60.0), height), Sense::click_and_drag());
 
     let mut changed = false;
-    if resp.dragged() || resp.clicked() {
+    if resp.dragged() || resp.clicked() || resp.drag_stopped() {
         if let Some(pos) = resp.interact_pointer_pos() {
             let pad = 6.0;
             let usable = (rect.width() - pad * 2.0).max(1.0);

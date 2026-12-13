@@ -7,11 +7,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, HDC, HMONITOR,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, RedrawWindow, HDC, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_FRAME, RDW_INTERNALPAINT,
+    RDW_INVALIDATE, RDW_UPDATENOW,
 };
-
-const MONITORINFOF_PRIMARY: u32 = 1;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
@@ -23,12 +22,14 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
 };
 
 use crate::model::MonitorInfoItem;
 
+const MONITORINFOF_PRIMARY: u32 = 1;
 const WM_PAINT_MSG: u32 = 0x000F;
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -100,10 +101,29 @@ pub fn is_window_visible(hwnd: isize) -> bool {
     if hwnd == 0 {
         return false;
     }
-    unsafe { IsWindowVisible(hwnd as HWND) != 0 }
+    unsafe { IsWindowVisible(hwnd as HWND) != 0 && IsIconic(hwnd as HWND) == 0 }
 }
 
-pub fn show_hwnd_on_cursor_monitor(hwnd: isize, topmost: bool) {
+/// Moves a hidden window offscreen so eframe's unavoidable Frame-0 `set_visible(true)` never flashes.
+pub fn park_hwnd_offscreen(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd as HWND,
+            std::ptr::null_mut(),
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Centers the window on the cursor monitor without revealing it (safe before Frame 0).
+pub fn position_hwnd_on_cursor_monitor(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
@@ -113,7 +133,7 @@ pub fn show_hwnd_on_cursor_monitor(hwnd: isize, topmost: bool) {
         let (win_w, win_h) = if GetWindowRect(h, &mut rect) != 0 {
             ((rect.right - rect.left).max(400), (rect.bottom - rect.top).max(300))
         } else {
-            (780, 580)
+            (820, 580)
         };
 
         let mut pt = POINT { x: 0, y: 0 };
@@ -132,32 +152,78 @@ pub fn show_hwnd_on_cursor_monitor(hwnd: isize, topmost: bool) {
             let work_h = (work.bottom - work.top).max(1);
             let x = work.left + ((work_w - win_w) / 2).max(0);
             let y_ideal = work.top + ((work_h - win_h) / 2).max(0);
-            let y_max = (work.bottom - win_h - 12).max(work.top);
-            let y = y_ideal.clamp(work.top + 12, y_max);
-            SetWindowPos(h, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+            let y_min = work.top + 12;
+            let y_max = (work.bottom - win_h - 12).max(y_min);
+            let y = if win_h + 24 >= work_h {
+                work.top
+            } else {
+                y_ideal.clamp(y_min, y_max)
+            };
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
+    }
+}
 
+pub fn show_hwnd_on_cursor_monitor(hwnd: isize, topmost: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    position_hwnd_on_cursor_monitor(hwnd);
+    let h = hwnd as HWND;
+    unsafe {
         ShowWindow(h, SW_SHOW);
-        ShowWindow(h, SW_RESTORE);
-        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        }
+        SetWindowPos(
+            h,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
         if !topmost {
-            SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(
+                h,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
         }
 
         let fg_hwnd = GetForegroundWindow();
-        let cur_tid = GetCurrentThreadId();
+        let target_tid = GetWindowThreadProcessId(h, std::ptr::null_mut());
         let fg_tid = if !fg_hwnd.is_null() {
             GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
         } else {
             0
         };
-        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attached = fg_tid != 0 && target_tid != 0 && fg_tid != target_tid
+            && AttachThreadInput(target_tid, fg_tid, 1) != 0;
         let _ = BringWindowToTop(h);
         let _ = SetForegroundWindow(h);
         if attached {
-            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            let _ = AttachThreadInput(target_tid, fg_tid, 0);
         }
-        let _ = InvalidateRect(h, std::ptr::null(), 0);
+        let _ = RedrawWindow(
+            h,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_INTERNALPAINT | RDW_UPDATENOW,
+        );
     }
 }
 
@@ -176,7 +242,6 @@ pub fn hide_hwnd(hwnd: isize) {
     }
     unsafe {
         ShowWindow(hwnd as HWND, SW_HIDE);
-        PostMessageW(hwnd as HWND, WM_PAINT_MSG, 0, 0);
     }
 }
 
@@ -205,16 +270,6 @@ pub fn spawn_hidden_poll_guard(
     }
     let ui_tid = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || {
-        for &delay_ms in &[60u64, 250, 700] {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            if is_stopped() {
-                return;
-            }
-            if !is_visible() && !is_window_visible(hwnd) {
-                wake_hidden_hwnd(hwnd);
-            }
-        }
-
         let thread_handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, ui_tid) };
         if thread_handle.is_null() {
             return;
@@ -263,6 +318,15 @@ pub fn apply_dwm_style(hwnd: isize) {
         let _ = DwmSetWindowAttribute(h, 33, &corner as *const i32 as *const _, 4);
         let border_color: u32 = 0x002A2727;
         let _ = DwmSetWindowAttribute(h, 34, &border_color as *const u32 as *const _, 4);
+        SetWindowPos(
+            h,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
 }
 
@@ -332,6 +396,14 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(enable: bool) -> Result<(), String> {
+    // Resolve current_exe before opening registry handle so no handle leaks on error
+    let cmd_opt = if enable {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        Some(format!("\"{}\" --minimized", exe.display()))
+    } else {
+        None
+    };
+
     unsafe {
         let key_w = to_wide(RUN_KEY);
         let val_w = to_wide(APP_VAL);
@@ -341,9 +413,7 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
             return Err(format!("RegOpenKeyExW failed: {}", open_res));
         }
 
-        let res = if enable {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let cmd = format!("\"{}\" --minimized", exe.display());
+        let res = if let Some(cmd) = cmd_opt {
             let cmd_w = to_wide(&cmd);
             RegSetValueExW(
                 hkey,

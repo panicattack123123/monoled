@@ -30,7 +30,14 @@ pub struct BleConnection {
     device: BluetoothLEDevice,
     _service: GattDeviceService,
     write_char: GattCharacteristic,
-    last_stream_write: Instant,
+    last_stream_write: Option<Instant>,
+}
+
+impl Drop for BleConnection {
+    fn drop(&mut self) {
+        let _ = self._service.Close();
+        let _ = self.device.Close();
+    }
 }
 
 impl BleConnection {
@@ -65,49 +72,81 @@ impl BleConnection {
         };
 
         let svc_uuid = GUID::from_u128(SERVICE_FFF0);
-        let svc_res = device
+        let svc_res = match device
             .GetGattServicesForUuidWithCacheModeAsync(svc_uuid, BluetoothCacheMode::Uncached)
-            .map_err(|e| format!("GATT services async failed: {}", e))?
-            .get()
-            .map_err(|e| format!("GATT services failed: {}", e))?;
+            .and_then(|op| op.get())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = device.Close();
+                return Err(format!("GATT services failed: {}", e));
+            }
+        };
 
-        if svc_res.Status().map_err(|e| e.to_string())? != GattCommunicationStatus::Success {
+        if svc_res.Status().unwrap_or(GattCommunicationStatus::Unreachable)
+            != GattCommunicationStatus::Success
+        {
             let _ = device.Close();
             return Err("Device unreachable (off or busy with phone)".to_string());
         }
-        let services = svc_res.Services().map_err(|e| e.to_string())?;
-        if services.Size().unwrap_or(0) == 0 {
-            let _ = device.Close();
-            return Err("GATT service 0xFFF0 not found".to_string());
-        }
-        let service = services.GetAt(0).map_err(|e| e.to_string())?;
+        let services = match svc_res.Services() {
+            Ok(s) if s.Size().unwrap_or(0) > 0 => s,
+            _ => {
+                let _ = device.Close();
+                return Err("GATT service 0xFFF0 not found".to_string());
+            }
+        };
+        let service = match services.GetAt(0) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = device.Close();
+                return Err(e.to_string());
+            }
+        };
 
         let ch_uuid = GUID::from_u128(CHAR_FFF3);
-        let ch_res = service
+        let ch_res = match service
             .GetCharacteristicsForUuidWithCacheModeAsync(ch_uuid, BluetoothCacheMode::Uncached)
-            .map_err(|e| format!("GATT char async failed: {}", e))?
-            .get()
-            .map_err(|e| format!("GATT char failed: {}", e))?;
+            .and_then(|op| op.get())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = service.Close();
+                let _ = device.Close();
+                return Err(format!("GATT char failed: {}", e));
+            }
+        };
 
-        if ch_res.Status().map_err(|e| e.to_string())? != GattCommunicationStatus::Success {
+        if ch_res.Status().unwrap_or(GattCommunicationStatus::Unreachable)
+            != GattCommunicationStatus::Success
+        {
             let _ = service.Close();
             let _ = device.Close();
             return Err("GATT characteristic 0xFFF3 unreachable".to_string());
         }
-        let chars = ch_res.Characteristics().map_err(|e| e.to_string())?;
-        if chars.Size().unwrap_or(0) == 0 {
-            let _ = service.Close();
-            let _ = device.Close();
-            return Err("GATT characteristic 0xFFF3 not found".to_string());
-        }
-        let write_char = chars.GetAt(0).map_err(|e| e.to_string())?;
+        let chars = match ch_res.Characteristics() {
+            Ok(c) if c.Size().unwrap_or(0) > 0 => c,
+            _ => {
+                let _ = service.Close();
+                let _ = device.Close();
+                return Err("GATT characteristic 0xFFF3 not found".to_string());
+            }
+        };
+        let write_char = match chars.GetAt(0) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = service.Close();
+                let _ = device.Close();
+                return Err(e.to_string());
+            }
+        };
 
         Ok(Self {
             rgb_order,
             device,
             _service: service,
             write_char,
-            last_stream_write: Instant::now() - Duration::from_secs(1),
+            last_stream_write: None,
         })
     }
 
@@ -119,8 +158,12 @@ impl BleConnection {
     }
 
     pub fn write(&mut self, payload: &[u8], stream: bool) -> Result<bool, String> {
-        if stream && self.last_stream_write.elapsed() < Duration::from_millis(40) {
-            return Ok(false);
+        if stream {
+            if let Some(prev) = self.last_stream_write {
+                if prev.elapsed() < Duration::from_millis(40) {
+                    return Ok(false);
+                }
+            }
         }
         let writer = DataWriter::new().map_err(|e| e.to_string())?;
         writer.WriteBytes(payload).map_err(|e| e.to_string())?;
@@ -135,13 +178,12 @@ impl BleConnection {
         if status != GattCommunicationStatus::Success {
             return Err(format!("GATT write failed: {:?}", status));
         }
-        self.last_stream_write = Instant::now();
+        self.last_stream_write = Some(Instant::now());
         Ok(true)
     }
 
     pub fn close(self) {
-        let _ = self._service.Close();
-        let _ = self.device.Close();
+        // Drop closes _service and device cleanly
     }
 }
 
@@ -255,7 +297,10 @@ pub fn scan_ble_devices(
     });
 
     let token = watcher.Received(&handler).map_err(|e| e.to_string())?;
-    watcher.Start().map_err(|e| format!("BLE scan start failed: {}", e))?;
+    if let Err(e) = watcher.Start() {
+        let _ = watcher.RemoveReceived(token);
+        return Err(format!("BLE scan start failed: {}", e));
+    }
 
     let start = Instant::now();
     while start.elapsed() < duration && !stop_flag.load(Ordering::Relaxed) {

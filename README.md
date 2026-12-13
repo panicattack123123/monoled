@@ -54,3 +54,7 @@ Part of a minimalist monochrome Windows utility suite:
 ## License
 
 [MIT](LICENSE)
+
+---
+
+<sub>Made with love & Antigravity.</sub>

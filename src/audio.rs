@@ -24,7 +24,8 @@ const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
-// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00AA00389B71}
+// KSDATAFORMAT_SUBTYPE_PCM = {00000001-...}, IEEE_FLOAT = {00000003-...}
+const SUBTYPE_PCM_DATA1: u32 = 1;
 const SUBTYPE_IEEE_FLOAT_DATA1: u32 = 3;
 
 #[derive(Clone, Default)]
@@ -35,24 +36,32 @@ pub struct AudioSharedOut {
 
 pub struct AudioCaptureHandle {
     stop: Arc<AtomicBool>,
+    auto_gain: Arc<AtomicBool>,
     out: Arc<Mutex<AudioSharedOut>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AudioCaptureHandle {
-    pub fn start() -> Self {
+    pub fn start(auto_gain_init: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let auto_gain = Arc::new(AtomicBool::new(auto_gain_init));
         let out = Arc::new(Mutex::new(AudioSharedOut::default()));
         let stop_t = stop.clone();
+        let agc_t = auto_gain.clone();
         let out_t = out.clone();
         let join = std::thread::spawn(move || {
-            run_audio_thread(stop_t, out_t);
+            run_audio_thread(stop_t, agc_t, out_t);
         });
         Self {
             stop,
+            auto_gain,
             out,
             join: Some(join),
         }
+    }
+
+    pub fn set_auto_gain(&self, enabled: bool) {
+        self.auto_gain.store(enabled, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> AudioSharedOut {
@@ -83,7 +92,11 @@ fn get_default_device_id(enumerator: &IMMDeviceEnumerator) -> Option<(IMMDevice,
     }
 }
 
-fn run_audio_thread(stop: Arc<AtomicBool>, out: Arc<Mutex<AudioSharedOut>>) {
+fn run_audio_thread(
+    stop: Arc<AtomicBool>,
+    auto_gain: Arc<AtomicBool>,
+    out: Arc<Mutex<AudioSharedOut>>,
+) {
     unsafe {
         let hr_co = CoInitializeEx(None, COINIT_MULTITHREADED);
         let co_ok = hr_co.is_ok();
@@ -110,8 +123,7 @@ fn run_audio_thread(stop: Arc<AtomicBool>, out: Arc<Mutex<AudioSharedOut>>) {
                 }
             };
 
-            if !run_wasapi_loopback(&enumerator, &dev, &dev_id, &hann, &stop, &out) {
-                // Fallback to Core Audio peak meter if loopback failed on this driver
+            if !run_wasapi_loopback(&enumerator, &dev, &dev_id, &hann, &stop, &auto_gain, &out) {
                 run_peak_meter_fallback(&enumerator, &dev, &dev_id, &stop, &out);
             }
 
@@ -132,6 +144,7 @@ unsafe fn run_wasapi_loopback(
     dev_id: &str,
     hann: &[f32],
     stop: &Arc<AtomicBool>,
+    auto_gain: &Arc<AtomicBool>,
     out: &Arc<Mutex<AudioSharedOut>>,
 ) -> bool {
     let client: IAudioClient = match dev.Activate(CLSCTX_ALL, None) {
@@ -160,7 +173,13 @@ unsafe fn run_wasapi_loopback(
     } else {
         false
     };
-    let is_pcm16 = !is_float && (fmt.wFormatTag == WAVE_FORMAT_PCM || fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE) && bits == 16;
+    let is_pcm16 = !is_float
+        && bits == 16
+        && (fmt.wFormatTag == WAVE_FORMAT_PCM
+            || (fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE
+                && fmt.cbSize >= 22
+                && (*(mix_ptr as *const WAVEFORMATEXTENSIBLE)).SubFormat.data1
+                    == SUBTYPE_PCM_DATA1));
 
     if !is_float && !is_pcm16 {
         CoTaskMemFree(Some(mix_ptr as *const _));
@@ -311,9 +330,13 @@ unsafe fn run_wasapi_loopback(
                 }
                 treb_raw /= (treb_hi - mid_hi).max(1) as f32;
 
-                // Adaptive Auto-Gain envelope
-                agc_env = (agc_env * 0.992).max(rms).max(0.03);
-                let gain = (0.32 / agc_env).clamp(0.75, 4.5);
+                // Adaptive Auto-Gain envelope (truly bypassed when user disables AGC)
+                let gain = if auto_gain.load(Ordering::Relaxed) {
+                    agc_env = (agc_env * 0.992).max(rms).max(0.03);
+                    (0.32 / agc_env).clamp(0.75, 4.5)
+                } else {
+                    1.0
+                };
 
                 let level = (rms * 3.4 * gain).clamp(0.0, 1.0);
                 let bass = (bass_raw * 4.2 * gain).clamp(0.0, 1.0);

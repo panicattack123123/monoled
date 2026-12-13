@@ -279,6 +279,8 @@ pub struct MusicConfig {
     pub style: MusicStyle,
     #[serde(default = "default_true")]
     pub auto_gain: bool,
+    #[serde(default = "default_music_fps")]
+    pub fps: u8,
     #[serde(default = "default_sens")]
     pub sensitivity: f32,
     #[serde(default = "default_attack")]
@@ -294,6 +296,7 @@ impl Default for MusicConfig {
         Self {
             style: MusicStyle::BassPulse,
             auto_gain: true,
+            fps: 18,
             sensitivity: 1.35,
             attack: 0.78,
             release: 0.38,
@@ -352,6 +355,10 @@ pub struct LedSettings {
     pub hotkeys_enabled: bool,
     #[serde(default)]
     pub hotkeys: HotkeyFlags,
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_tag: String,
 }
 
 impl Default for LedSettings {
@@ -368,6 +375,8 @@ impl Default for LedSettings {
             turn_off_on_quit: false,
             hotkeys_enabled: true,
             hotkeys: HotkeyFlags::default(),
+            check_updates: true,
+            skipped_update_tag: String::new(),
         }
     }
 }
@@ -386,11 +395,15 @@ impl LedSettings {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            let clean = raw.trim_start_matches('\u{feff}');
-            if let Ok(parsed) = serde_json::from_str::<Self>(clean) {
-                return parsed;
+        if path.exists() {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                let clean = raw.trim_start_matches('\u{feff}');
+                if let Ok(parsed) = serde_json::from_str::<Self>(clean) {
+                    return parsed;
+                }
             }
+            // Do not overwrite an existing unreadable/locked config file
+            return Self::default();
         }
         let def = Self::default();
         def.save();
@@ -480,6 +493,7 @@ fn default_sat() -> f32 { 1.35 }
 fn default_gamma() -> f32 { 1.15 }
 fn default_min_br() -> u8 { 10 }
 fn default_primary_mon() -> i32 { -1 }
+fn default_music_fps() -> u8 { 18 }
 fn default_sens() -> f32 { 1.35 }
 fn default_attack() -> f32 { 0.78 }
 fn default_release() -> f32 { 0.38 }

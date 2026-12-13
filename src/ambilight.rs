@@ -3,7 +3,7 @@
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP, HDC, SRCCOPY,
+    BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -18,6 +18,7 @@ const GRID_H: usize = 36;
 pub struct ScreenSampler {
     mem_dc: HDC,
     bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
     pixels: Vec<u8>, // BGRA 64*36*4
 }
 
@@ -40,11 +41,12 @@ impl ScreenSampler {
                 }
                 return None;
             }
-            SelectObject(mem_dc, bitmap);
+            let old_obj = SelectObject(mem_dc, bitmap);
             SetStretchBltMode(mem_dc, COLORONCOLOR as i32);
             Some(Self {
                 mem_dc,
                 bitmap,
+                old_obj,
                 pixels: vec![0u8; GRID_W * GRID_H * 4],
             })
         }
@@ -98,6 +100,8 @@ impl ScreenSampler {
                 bmiColors: [std::mem::zeroed()],
             };
 
+            // MSDN requires the bitmap to NOT be selected into the DC when calling GetDIBits
+            SelectObject(self.mem_dc, self.old_obj);
             let rows = GetDIBits(
                 self.mem_dc,
                 self.bitmap,
@@ -107,6 +111,7 @@ impl ScreenSampler {
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
+            SelectObject(self.mem_dc, self.bitmap);
             if rows == 0 {
                 return None;
             }
@@ -120,6 +125,9 @@ impl ScreenSampler {
 impl Drop for ScreenSampler {
     fn drop(&mut self) {
         unsafe {
+            if !self.mem_dc.is_null() && !self.old_obj.is_null() {
+                SelectObject(self.mem_dc, self.old_obj);
+            }
             if !self.bitmap.is_null() {
                 DeleteObject(self.bitmap);
             }
