@@ -1,0 +1,2754 @@
+use eframe::egui::{
+    self, Align, Color32, ColorImage, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
+    Frame, Id, Key, Layout, Margin, Rect, ResizeDirection, RichText, Rounding, Sense, Stroke,
+    TextureHandle, TextureOptions, Vec2, ViewportCommand,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::engine::{spawn_engine, LedCmd, LedShared, UiEvent};
+use crate::hooks::{shutdown_hooks, spawn_hooks};
+use crate::i18n::Lang;
+use crate::model::{
+    AmbilightAlgo, AmbilightZone, BleSnapshot, ColorPreset, LedMode, LedSettings, MonitorInfoItem,
+    MusicStyle, SavedDevice, SwEffect,
+};
+use crate::protocol::{hsv_to_rgb, rgb_to_hsv, ChannelOrder, HARDWARE_EFFECTS};
+use crate::tray::{AppTray, TrayAction};
+use crate::win_api::{
+    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, set_autostart,
+    set_hwnd_topmost, show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, SingleInstanceGuard,
+};
+
+// Exact mono suite Monochrome Glass Palette
+const BG_CANVAS: Color32 = Color32::from_rgb(9, 9, 11); // #09090B
+const BG_CARD: Color32 = Color32::from_rgb(17, 17, 20); // #111114
+const BG_SURFACE: Color32 = Color32::from_rgb(24, 24, 27); // #18181B
+const BG_HOVER: Color32 = Color32::from_rgb(34, 34, 39); // #222227
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 34, 40);
+const BORDER_STRONG: Color32 = Color32::from_rgb(60, 60, 70);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(250, 250, 250); // #FAFAFA
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 170); // #A1A1AA
+const TEXT_MUTED: Color32 = Color32::from_rgb(113, 113, 122); // #71717A
+const BAR_EMPTY: Color32 = Color32::from_rgb(28, 28, 33);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Light,
+    Effects,
+    Sync,
+    Devices,
+    Settings,
+}
+
+pub struct MonoledApp {
+    shared: Arc<LedShared>,
+    cmd_tx: Sender<LedCmd>,
+    _instance_guard: Arc<SingleInstanceGuard>,
+    tray: Option<AppTray>,
+    hwnd: isize,
+    tab: Tab,
+    dwm_applied: bool,
+    shown_at: Instant,
+    startup_stage: u8,
+    hide_after_first_frame: bool,
+
+    wheel_tex: Option<TextureHandle>,
+    hex_buf: String,
+    hex_synced_rgb: (u8, u8, u8),
+    new_preset_name: String,
+    renaming_addr: Option<String>,
+    rename_buf: String,
+
+    autostart_cached: bool,
+    status_toast: Option<(String, Instant)>,
+    last_tooltip_update: Instant,
+    force_quit: bool,
+
+    screenshot_path: Option<String>,
+    screenshot_wait_ble: bool,
+    screenshot_started: Instant,
+    screenshot_requested: bool,
+}
+
+impl MonoledApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        shared: Arc<LedShared>,
+        instance_guard: SingleInstanceGuard,
+        start_minimized: bool,
+        screenshot_path: Option<String>,
+        screenshot_wait_ble: bool,
+    ) -> Self {
+        configure_fonts_and_style(&cc.egui_ctx);
+
+        let hwnd = cc
+            .window_handle()
+            .ok()
+            .and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0);
+
+        shared.main_hwnd.store(hwnd, Ordering::Relaxed);
+        apply_dwm_style(hwnd);
+
+        let cmd_tx = spawn_engine(shared.clone(), cc.egui_ctx.clone());
+        spawn_hooks(shared.clone(), cmd_tx.clone(), cc.egui_ctx.clone());
+
+        let (init_lang, init_rgb) = shared
+            .settings
+            .lock()
+            .map(|s| (s.lang, (s.state.r, s.state.g, s.state.b)))
+            .unwrap_or((Lang::En, (255, 20, 147)));
+
+        let tray = if screenshot_path.is_none() {
+            AppTray::new(cc.egui_ctx.clone(), shared.clone(), cmd_tx.clone(), hwnd, init_lang).ok()
+        } else {
+            None
+        };
+        let autostart_cached = is_autostart_enabled();
+
+        let guard = Arc::new(instance_guard);
+        {
+            let g = guard.clone();
+            let ctx = cc.egui_ctx.clone();
+            let sh = shared.clone();
+            std::thread::spawn(move || {
+                while !sh.stop.load(Ordering::Relaxed) {
+                    if g.wait_show_requested(200) {
+                        sh.visible.store(true, Ordering::Relaxed);
+                        let pinned = sh.pinned.load(Ordering::Relaxed);
+                        show_hwnd_on_cursor_monitor(hwnd, pinned);
+                        sh.push_event(UiEvent::ShowPopup);
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
+
+        if start_minimized {
+            hide_hwnd(hwnd);
+        }
+
+        spawn_hidden_poll_guard(
+            hwnd,
+            {
+                let sh = shared.clone();
+                move || sh.visible.load(Ordering::Relaxed)
+            },
+            {
+                let sh = shared.clone();
+                move || sh.stop.load(Ordering::Relaxed)
+            },
+        );
+
+        let wheel_tex = Some(build_color_wheel_texture(&cc.egui_ctx, 360));
+
+        Self {
+            shared,
+            cmd_tx,
+            _instance_guard: guard,
+            tray,
+            hwnd,
+            tab: Tab::Light,
+            dwm_applied: true,
+            shown_at: Instant::now(),
+            startup_stage: if start_minimized { 2 } else { 0 },
+            hide_after_first_frame: start_minimized,
+            wheel_tex,
+            hex_buf: format!("#{:02X}{:02X}{:02X}", init_rgb.0, init_rgb.1, init_rgb.2),
+            hex_synced_rgb: init_rgb,
+            new_preset_name: String::new(),
+            renaming_addr: None,
+            rename_buf: String::new(),
+            autostart_cached,
+            status_toast: None,
+            last_tooltip_update: Instant::now() - Duration::from_secs(20),
+            force_quit: false,
+            screenshot_path,
+            screenshot_wait_ble,
+            screenshot_started: Instant::now(),
+            screenshot_requested: false,
+        }
+    }
+
+    pub fn set_initial_tab(&mut self, name: &str) {
+        self.tab = match name.to_lowercase().as_str() {
+            "effects" => Tab::Effects,
+            "sync" | "ambilight" | "music" => Tab::Sync,
+            "devices" => Tab::Devices,
+            "settings" => Tab::Settings,
+            _ => Tab::Light,
+        };
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
+        self.shared.visible.store(show, Ordering::Relaxed);
+        if show {
+            let pinned = self.shared.pinned.load(Ordering::Relaxed);
+            show_hwnd_on_cursor_monitor(self.hwnd, pinned);
+            self.shown_at = Instant::now();
+            self.dwm_applied = false;
+            ctx.request_repaint();
+        } else {
+            hide_hwnd(self.hwnd);
+        }
+    }
+
+    fn quit_app(&mut self, ctx: &egui::Context) {
+        self.force_quit = true;
+        self.shared.stop.store(true, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(LedCmd::Shutdown);
+        shutdown_hooks(&self.shared);
+        if self.screenshot_path.is_none() {
+            self.shared.save_now();
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    fn handle_events_and_tray(&mut self, ctx: &egui::Context) {
+        for ev in self.shared.drain_events() {
+            match ev {
+                UiEvent::ShowPopup => {
+                    if self.shared.visible.load(Ordering::Relaxed) {
+                        self.shown_at = Instant::now();
+                        self.dwm_applied = false;
+                    }
+                }
+                UiEvent::Toast(msg) => self.show_toast(msg),
+            }
+        }
+
+        let actions = if let Some(ref tray) = self.tray {
+            tray.poll_actions()
+        } else {
+            Vec::new()
+        };
+
+        for action in actions {
+            match action {
+                TrayAction::OpenDataFolder => {
+                    let dir = LedSettings::data_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                }
+                TrayAction::Quit => {
+                    self.quit_app(ctx);
+                }
+            }
+        }
+
+        if self.last_tooltip_update.elapsed() >= Duration::from_secs(2) {
+            self.last_tooltip_update = Instant::now();
+            if let Some(ref tray) = self.tray {
+                let (lang, power, br, mode) = self
+                    .shared
+                    .settings
+                    .lock()
+                    .map(|s| (s.lang, s.state.power, s.state.brightness, s.state.mode))
+                    .unwrap_or((Lang::En, false, 75, LedMode::Color));
+                let conn = self.shared.snapshot.lock().map(|s| s.connected).unwrap_or(false);
+                let mode_str = match mode {
+                    LedMode::Ambilight => "Ambilight",
+                    LedMode::Music => lang.pick("Звук", "Music"),
+                    LedMode::HwEffect | LedMode::SwEffect => lang.pick("Эффект", "Effect"),
+                    LedMode::Color => lang.pick("Цвет", "Color"),
+                };
+                let tip = if !conn {
+                    format!("monoled · {}", lang.pick("нет связи", "offline"))
+                } else if !power {
+                    format!("monoled · {}", lang.pick("выкл", "off"))
+                } else {
+                    format!("monoled · {}% · {}", br, mode_str)
+                };
+                tray.set_tooltip(&tip);
+            }
+        }
+    }
+
+    fn render_top_bar(&mut self, ctx: &egui::Context, snap: &BleSnapshot, settings: &LedSettings) {
+        let lang = settings.lang;
+        let is_pinned = self.shared.pinned.load(Ordering::Relaxed);
+        let power = settings.state.power;
+        let dot_col = if power {
+            let (r, g, b) = snap.live_rgb;
+            Color32::from_rgb(r, g, b)
+        } else {
+            TEXT_MUTED
+        };
+
+        egui::TopBottomPanel::top("monoled_top")
+            .frame(
+                Frame::none()
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(16.0, 10.0))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // Draggable brand area
+                    let drag_resp = ui
+                        .horizontal(|ui| {
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                dot_rect.shrink(1.0),
+                                Rounding::same(3.0),
+                                dot_col,
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("monoled")
+                                    .font(FontId::new(15.0, FontFamily::Monospace))
+                                    .color(TEXT_PRIMARY)
+                                    .strong(),
+                            );
+                        })
+                        .response
+                        .interact(Sense::drag());
+                    if drag_resp.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+
+                    ui.add_space(4.0);
+
+                    // Compact quick power badge
+                    let pwr_txt = if power {
+                        format!("ON · {}%", settings.state.brightness)
+                    } else {
+                        "OFF".to_string()
+                    };
+                    let pwr_btn = egui::Button::new(
+                        RichText::new(pwr_txt)
+                            .font(FontId::new(10.5, FontFamily::Monospace))
+                            .color(if power { TEXT_PRIMARY } else { TEXT_MUTED }),
+                    )
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if power { BORDER_STRONG } else { BORDER_SUBTLE },
+                    ))
+                    .rounding(Rounding::same(6.0))
+                    .min_size(Vec2::new(0.0, 24.0));
+                    if ui.add(pwr_btn).clicked() {
+                        let _ = self.cmd_tx.send(LedCmd::TogglePower);
+                    }
+
+                    ui.add_space(8.0);
+
+                    // Pill Tabs
+                    let sync_active =
+                        power && matches!(settings.state.mode, LedMode::Ambilight | LedMode::Music);
+                    let sync_label = if sync_active {
+                        match settings.state.mode {
+                            LedMode::Ambilight => lang.pick("Синхр. (AMBI)", "Sync (AMBI)"),
+                            LedMode::Music => lang.pick("Синхр. (BEAT)", "Sync (BEAT)"),
+                            _ => lang.pick("Синхр.", "Sync"),
+                        }
+                    } else {
+                        lang.pick("Синхр.", "Sync")
+                    };
+
+                    let tabs = [
+                        (Tab::Light, lang.pick("Свет", "Light")),
+                        (Tab::Effects, lang.pick("Эффекты", "Effects")),
+                        (Tab::Sync, sync_label),
+                        (Tab::Devices, lang.pick("Ленты", "Devices")),
+                        (Tab::Settings, lang.pick("Настройки", "Settings")),
+                    ];
+
+                    for (t, label) in tabs {
+                        let active = self.tab == t;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                .color(if active { BG_CANVAS } else { TEXT_SECONDARY }),
+                        )
+                        .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                        ))
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(0.0, 28.0));
+                        if ui.add(btn).clicked() {
+                            self.tab = t;
+                            if t == Tab::Sync {
+                                self.shared.refresh_monitors();
+                            }
+                        }
+                    }
+
+                    // Drag spacer + right controls (pin & hide)
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let hide_btn = egui::Button::new(
+                            RichText::new("—")
+                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(28.0, 26.0));
+                        if ui.add(hide_btn).clicked() {
+                            self.set_visible(ctx, false);
+                        }
+
+                        let pin_btn = egui::Button::new(
+                            RichText::new("pin")
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(if is_pinned { BG_CANVAS } else { TEXT_SECONDARY }),
+                        )
+                        .fill(if is_pinned { TEXT_PRIMARY } else { BG_SURFACE })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_pinned { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                        ))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(36.0, 26.0));
+                        if ui.add(pin_btn).clicked() {
+                            let next = !is_pinned;
+                            self.shared.pinned.store(next, Ordering::Relaxed);
+                            set_hwnd_topmost(self.hwnd, next);
+                        }
+
+                        // Remaining header drag handle
+                        let avail = ui.available_size();
+                        if avail.x > 16.0 {
+                            let (_, drag_r) = ui.allocate_exact_size(
+                                Vec2::new(avail.x, 24.0),
+                                Sense::drag(),
+                            );
+                            if drag_r.drag_started() {
+                                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    // =========================================================================
+    // TAB 1: LIGHT (Color Wheel, Brightness, Kelvin, Presets)
+    // =========================================================================
+
+    fn render_light_tab(&mut self, ui: &mut egui::Ui, snap: &BleSnapshot, settings: &LedSettings) {
+        let lang = settings.lang;
+        let st = &settings.state;
+
+        // First-run onboarding banner if no strips saved yet (clean for GitHub buddy!)
+        if settings.devices.is_empty() {
+            mono_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "ЛЕНТА ЕЩЁ НЕ ПОДКЛЮЧЕНА",
+                                "NO LED STRIP PAIRED YET",
+                            ))
+                            .font(FontId::new(10.5, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "Нажми «Сканировать», чтобы найти ELK-BLEDOM / Lotus Lantern поблизости.",
+                                "Click Scan to discover nearby ELK-BLEDOM / Lotus Lantern strips over Bluetooth LE.",
+                            ))
+                            .font(FontId::new(12.5, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_pill_btn(
+                            ui,
+                            lang.pick("Сканировать BLE", "Scan Bluetooth"),
+                            !snap.scanning,
+                        ) {
+                            self.tab = Tab::Devices;
+                            let _ = self.cmd_tx.send(LedCmd::ScanBle);
+                        }
+                    });
+                });
+            });
+            ui.add_space(10.0);
+        }
+
+        // Sync HEX input text when external state changes color
+        let cur_rgb = (st.r, st.g, st.b);
+        if cur_rgb != self.hex_synced_rgb {
+            self.hex_buf = format!("#{:02X}{:02X}{:02X}", st.r, st.g, st.b);
+            self.hex_synced_rgb = cur_rgb;
+        }
+
+        let total_w = ui.available_width();
+        let left_w = 248.0_f32;
+        let gap = 12.0_f32;
+        let right_w = (total_w - left_w - gap).max(320.0);
+
+        ui.horizontal_top(|ui| {
+            // LEFT COLUMN: Color Wheel + HEX/RGB
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, ui.available_height()),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    mono_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.pick("ЦВЕТ", "COLOR"))
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (sw_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    sw_rect,
+                                    Rounding::same(4.0),
+                                    Color32::from_rgb(st.r, st.g, st.b),
+                                );
+                                ui.painter().rect_stroke(
+                                    sw_rect,
+                                    Rounding::same(4.0),
+                                    Stroke::new(1.0_f32, BORDER_STRONG),
+                                );
+                            });
+                        });
+                        ui.add_space(8.0);
+
+                        // Interactive Color Wheel
+                        let wheel_size = 212.0;
+                        ui.horizontal(|ui| {
+                            let pad = ((ui.available_width() - wheel_size) * 0.5).max(0.0);
+                            if pad > 0.0 {
+                                ui.add_space(pad);
+                            }
+                            if let Some((nr, ng, nb, commit)) = self.render_color_wheel(
+                                ui,
+                                wheel_size,
+                                (st.r, st.g, st.b),
+                            ) {
+                                let _ = self.cmd_tx.send(LedCmd::SetColor {
+                                    r: nr,
+                                    g: ng,
+                                    b: nb,
+                                    stream: !commit,
+                                });
+                            }
+                        });
+
+                        ui.add_space(10.0);
+
+                        // HEX input row
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("HEX")
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                            );
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.hex_buf)
+                                    .font(FontId::new(12.5, FontFamily::Monospace))
+                                    .desired_width(ui.available_width() - 4.0)
+                                    .margin(Margin::symmetric(8.0, 5.0)),
+                            );
+                            if resp.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                                if let Some((r, g, b)) = parse_hex_color(&self.hex_buf) {
+                                    self.hex_synced_rgb = (r, g, b);
+                                    let _ = self.cmd_tx.send(LedCmd::SetColor {
+                                        r,
+                                        g,
+                                        b,
+                                        stream: false,
+                                    });
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        // R / G / B drag values
+                        let mut r_v = st.r;
+                        let mut g_v = st.g;
+                        let mut b_v = st.b;
+                        let mut rgb_changed = false;
+                        ui.columns(3, |cols| {
+                            for (idx, (lbl, val)) in
+                                [("R", &mut r_v), ("G", &mut g_v), ("B", &mut b_v)]
+                                    .into_iter()
+                                    .enumerate()
+                            {
+                                Frame::none()
+                                    .fill(BG_SURFACE)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(Rounding::same(6.0))
+                                    .inner_margin(Margin::symmetric(6.0, 4.0))
+                                    .show(&mut cols[idx], |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(lbl)
+                                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(val)
+                                                        .range(0..=255)
+                                                        .speed(1.0),
+                                                )
+                                                .changed()
+                                            {
+                                                rgb_changed = true;
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                        if rgb_changed {
+                            let _ = self.cmd_tx.send(LedCmd::SetColor {
+                                r: r_v,
+                                g: g_v,
+                                b: b_v,
+                                stream: false,
+                            });
+                        }
+                    });
+                },
+            );
+
+            ui.add_space(gap);
+
+            // RIGHT COLUMN: Status+Power, Brightness, Temperature, Presets
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, ui.available_height()),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    // Status & Power Strip
+                    mono_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let status_col = if snap.connected {
+                                TEXT_PRIMARY
+                            } else if snap.connecting {
+                                TEXT_SECONDARY
+                            } else {
+                                TEXT_MUTED
+                            };
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(dot_r.center(), 3.5, status_col);
+
+                            let conn_txt = if snap.connected {
+                                let names: Vec<&str> = snap
+                                    .devices
+                                    .iter()
+                                    .filter(|d| d.connected)
+                                    .map(|d| d.name.as_str())
+                                    .collect();
+                                if names.len() > 1 {
+                                    format!(
+                                        "{} ({})",
+                                        lang.pick("Подключено", "Connected"),
+                                        names.len()
+                                    )
+                                } else {
+                                    names
+                                        .first()
+                                        .copied()
+                                        .unwrap_or(lang.pick("Подключено", "Connected"))
+                                        .to_string()
+                                }
+                            } else if snap.connecting {
+                                lang.pick("Подключение…", "Connecting…").to_string()
+                            } else {
+                                lang.pick("Нет связи", "Disconnected").to_string()
+                            };
+                            ui.label(
+                                RichText::new(conn_txt)
+                                    .font(FontId::new(13.0, FontFamily::Proportional))
+                                    .color(TEXT_PRIMARY)
+                                    .strong(),
+                            );
+
+                            if snap.sleep_remaining_secs > 0 {
+                                ui.add_space(4.0);
+                                mini_tag(ui, &format_timer_short(snap.sleep_remaining_secs));
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let label = if st.power {
+                                    lang.pick("Вкл", "ON")
+                                } else {
+                                    lang.pick("Выкл", "OFF")
+                                };
+                                let pbtn = egui::Button::new(
+                                    RichText::new(label)
+                                        .font(FontId::new(12.0, FontFamily::Monospace))
+                                        .color(if st.power { BG_CANVAS } else { TEXT_SECONDARY })
+                                        .strong(),
+                                )
+                                .fill(if st.power { TEXT_PRIMARY } else { BG_SURFACE })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if st.power { TEXT_PRIMARY } else { BORDER_STRONG },
+                                ))
+                                .rounding(Rounding::same(7.0))
+                                .min_size(Vec2::new(62.0, 28.0));
+                                if ui.add(pbtn).clicked() {
+                                    let _ = self.cmd_tx.send(LedCmd::TogglePower);
+                                }
+
+                                if !snap.connected && !settings.devices.is_empty() {
+                                    if ghost_btn(
+                                        ui,
+                                        lang.pick("Подключить", "Reconnect"),
+                                        !snap.connecting,
+                                    ) {
+                                        let _ = self.cmd_tx.send(LedCmd::ConnectAll);
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Brightness & Color Temperature Card
+                    mono_card(ui, |ui| {
+                        // Brightness
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.pick("ЯРКОСТЬ", "BRIGHTNESS"))
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{}%", st.brightness))
+                                        .font(FontId::new(12.5, FontFamily::Monospace))
+                                        .color(TEXT_PRIMARY),
+                                );
+                            });
+                        });
+                        let mut br_f = st.brightness as f32 / 100.0;
+                        let sw = ui.available_width();
+                        let (br_changed, br_released) =
+                            monochrome_slider(ui, &mut br_f, sw, None);
+                        if br_changed || br_released {
+                            let val = (br_f * 100.0).round().clamp(1.0, 100.0) as u8;
+                            let _ = self.cmd_tx.send(LedCmd::SetBrightness {
+                                value: val,
+                                stream: !br_released,
+                            });
+                        }
+
+                        ui.add_space(8.0);
+
+                        // Color Temperature
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.pick("ТЕМПЕРАТУРА БЕЛОГО", "COLOR TEMPERATURE"))
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} K", st.kelvin))
+                                        .font(FontId::new(12.5, FontFamily::Monospace))
+                                        .color(TEXT_PRIMARY),
+                                );
+                            });
+                        });
+                        let mut kv_f = ((st.kelvin as f32 - 1800.0) / (9000.0 - 1800.0)).clamp(0.0, 1.0);
+                        let (kv_changed, kv_released) =
+                            monochrome_slider(ui, &mut kv_f, sw, Some((Color32::from_rgb(255, 165, 85), Color32::from_rgb(195, 224, 255))));
+                        if kv_changed || kv_released {
+                            let k = (1800.0 + kv_f * (9000.0 - 1800.0)).round() as u32;
+                            let k = (k / 100) * 100;
+                            let _ = self.cmd_tx.send(LedCmd::SetKelvin {
+                                kelvin: k,
+                                stream: !kv_released,
+                            });
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Presets Card
+                    mono_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.pick("ПРЕСЕТЫ", "PRESETS"))
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ghost_btn(ui, lang.pick("+ Сохранить", "+ Save"), true) {
+                                    let name = if self.new_preset_name.trim().is_empty() {
+                                        format!("#{:02X}{:02X}{:02X}", st.r, st.g, st.b)
+                                    } else {
+                                        self.new_preset_name.trim().to_string()
+                                    };
+                                    if let Ok(mut s) = self.shared.settings.lock() {
+                                        let id = format!(
+                                            "custom-{}",
+                                            std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .map(|d| d.as_millis())
+                                                .unwrap_or(0)
+                                        );
+                                        s.presets.push(ColorPreset {
+                                            id,
+                                            name: name.clone(),
+                                            r: st.r,
+                                            g: st.g,
+                                            b: st.b,
+                                            brightness: st.brightness,
+                                            builtin: false,
+                                        });
+                                        s.save();
+                                    }
+                                    self.new_preset_name.clear();
+                                    self.show_toast(lang.pick("Пресет сохранён", "Preset saved"));
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.new_preset_name)
+                                        .hint_text(lang.pick("Имя пресета…", "Preset name…"))
+                                        .font(FontId::new(11.5, FontFamily::Proportional))
+                                        .desired_width(115.0)
+                                        .margin(Margin::symmetric(7.0, 4.0)),
+                                );
+                            });
+                        });
+                        ui.add_space(8.0);
+
+                        let mut delete_id: Option<String> = None;
+                        let presets = settings.presets.clone();
+                        let col_count = 3usize;
+                        let rows = presets.len().div_ceil(col_count);
+                        for r_idx in 0..rows {
+                            ui.columns(col_count, |cols| {
+                                for c_idx in 0..col_count {
+                                    let i = r_idx * col_count + c_idx;
+                                    if let Some(p) = presets.get(i) {
+                                        let col = Color32::from_rgb(p.r, p.g, p.b);
+                                        let active = st.power
+                                            && st.mode == LedMode::Color
+                                            && st.r == p.r
+                                            && st.g == p.g
+                                            && st.b == p.b;
+                                        let resp = Frame::none()
+                                            .fill(BG_SURFACE)
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                                            ))
+                                            .rounding(Rounding::same(8.0))
+                                            .inner_margin(Margin::symmetric(8.0, 6.0))
+                                            .show(&mut cols[c_idx], |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let (dr, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(11.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(dr.center(), 5.0, col);
+
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&p.name)
+                                                                .font(FontId::new(
+                                                                    11.5,
+                                                                    FontFamily::Proportional,
+                                                                ))
+                                                                .color(TEXT_PRIMARY),
+                                                        )
+                                                        .truncate()
+                                                        .selectable(false),
+                                                    );
+
+                                                    if !p.builtin {
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("×")
+                                                                                .color(TEXT_MUTED)
+                                                                                .size(12.0),
+                                                                        )
+                                                                        .frame(false),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    delete_id = Some(p.id.clone());
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                            })
+                                            .response
+                                            .interact(Sense::click());
+                                        if resp.clicked() && delete_id.is_none() {
+                                            let _ = self.cmd_tx.send(LedCmd::ApplyPreset {
+                                                r: p.r,
+                                                g: p.g,
+                                                b: p.b,
+                                                brightness: p.brightness,
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+
+                        if let Some(pid) = delete_id {
+                            if let Ok(mut s) = self.shared.settings.lock() {
+                                s.presets.retain(|p| p.id != pid);
+                                s.save();
+                            }
+                        }
+                    });
+                },
+            );
+        });
+    }
+
+    // =========================================================================
+    // TAB 2: EFFECTS (Smooth Software Animations + 22 Hardware Modes)
+    // =========================================================================
+
+    fn render_effects_tab(&mut self, ui: &mut egui::Ui, settings: &LedSettings) {
+        let lang = settings.lang;
+        let st = &settings.state;
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Smooth Software Animations
+            mono_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick("ПЛАВНЫЕ АНИМАЦИИ", "SMOOTH ANIMATIONS"))
+                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "Работают поверх живого Bluetooth-канала — без ступенек",
+                                "Streamed live over BLE for silky transitions",
+                            ))
+                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{}%", st.sw_speed))
+                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                .color(TEXT_PRIMARY),
+                        );
+                        let mut sp_f = (st.sw_speed as f32 - 5.0) / 95.0;
+                        let (ch, rel) = monochrome_slider(ui, &mut sp_f, 130.0, None);
+                        if ch || rel {
+                            let v = (5.0 + sp_f * 95.0).round().clamp(5.0, 100.0) as u8;
+                            let _ = self.cmd_tx.send(LedCmd::SetSwSpeed(v));
+                        }
+                        ui.label(
+                            RichText::new(lang.pick("Скорость", "Speed"))
+                                .font(FontId::new(11.0, FontFamily::Proportional))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                for row in 0..3 {
+                    ui.columns(2, |cols| {
+                        for col in 0..2 {
+                            let ef = SwEffect::ALL[row * 2 + col];
+                            let active =
+                                st.power && st.mode == LedMode::SwEffect && st.sw_effect == ef;
+                            let fill = if active { TEXT_PRIMARY } else { BG_SURFACE };
+                            let stroke = if active { TEXT_PRIMARY } else { BORDER_SUBTLE };
+                            let title_col = if active { BG_CANVAS } else { TEXT_PRIMARY };
+                            let desc_col = if active {
+                                Color32::from_rgb(50, 50, 58)
+                            } else {
+                                TEXT_MUTED
+                            };
+
+                            let resp = Frame::none()
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, stroke))
+                                .rounding(Rounding::same(9.0))
+                                .inner_margin(Margin::symmetric(12.0, 9.0))
+                                .show(&mut cols[col], |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(ef.title(lang))
+                                            .font(FontId::new(12.5, FontFamily::Proportional))
+                                            .color(title_col)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(ef.desc(lang))
+                                            .font(FontId::new(11.0, FontFamily::Proportional))
+                                            .color(desc_col),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.clicked() {
+                                let _ = self.cmd_tx.send(LedCmd::SetSwEffect(ef));
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // Built-in Lotus Lantern Hardware Modes
+            mono_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "ВСТРОЕННЫЕ РЕЖИМЫ КОНТРОЛЛЕРА (LOTUS LANTERN)",
+                                "HARDWARE CONTROLLER MODES (LOTUS LANTERN)",
+                            ))
+                            .font(FontId::new(10.5, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "Работают автономно в чипе ленты — даже при выключенном ПК",
+                                "Executed on the strip controller itself — runs even when PC is off",
+                            ))
+                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{}%", st.hw_speed))
+                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                .color(TEXT_PRIMARY),
+                        );
+                        let mut sp_f = st.hw_speed as f32 / 100.0;
+                        let (ch, rel) = monochrome_slider(ui, &mut sp_f, 130.0, None);
+                        if rel {
+                            let v = (sp_f * 100.0).round().clamp(0.0, 100.0) as u8;
+                            let _ = self.cmd_tx.send(LedCmd::SetHwSpeed(v));
+                        } else if ch {
+                            if let Ok(mut s) = self.shared.settings.lock() {
+                                s.state.hw_speed = (sp_f * 100.0).round().clamp(0.0, 100.0) as u8;
+                            }
+                        }
+                        ui.label(
+                            RichText::new(lang.pick("Скорость", "Speed"))
+                                .font(FontId::new(11.0, FontFamily::Proportional))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                let cols_n = 3usize;
+                let rows = HARDWARE_EFFECTS.len().div_ceil(cols_n);
+                for r_idx in 0..rows {
+                    ui.columns(cols_n, |cols| {
+                        for c_idx in 0..cols_n {
+                            let idx = r_idx * cols_n + c_idx;
+                            if let Some(ef) = HARDWARE_EFFECTS.get(idx) {
+                                let active = st.power
+                                    && st.mode == LedMode::HwEffect
+                                    && st.hw_effect == ef.code;
+                                let btn = egui::Button::new(
+                                    RichText::new(ef.name(lang))
+                                        .font(FontId::new(11.5, FontFamily::Proportional))
+                                        .color(if active { BG_CANVAS } else { TEXT_PRIMARY }),
+                                )
+                                .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                                ))
+                                .rounding(Rounding::same(7.0))
+                                .min_size(Vec2::new(cols[c_idx].available_width(), 30.0));
+                                if cols[c_idx].add(btn).clicked() {
+                                    let _ = self.cmd_tx.send(LedCmd::SetHwEffect(ef.code));
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+        });
+    }
+
+    // =========================================================================
+    // TAB 3: SYNC (Tier-1 Ambilight + WASAPI Loopback FFT Music Sync)
+    // =========================================================================
+
+    fn render_sync_tab(&mut self, ui: &mut egui::Ui, snap: &BleSnapshot, settings: &LedSettings) {
+        let lang = settings.lang;
+        let st = &settings.state;
+        let ambi_on = st.power && st.mode == LedMode::Ambilight;
+        let music_on = st.power && st.mode == LedMode::Music;
+        let monitors: Vec<MonitorInfoItem> = self
+            .shared
+            .monitors
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // === TIER-1 AMBILIGHT CARD ===
+            mono_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Live color preview tile
+                    let (orb_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                    let preview_col = if ambi_on {
+                        Color32::from_rgb(snap.live_rgb.0, snap.live_rgb.1, snap.live_rgb.2)
+                    } else {
+                        BG_SURFACE
+                    };
+                    ui.painter()
+                        .rect_filled(orb_rect, Rounding::same(9.0), preview_col);
+                    ui.painter().rect_stroke(
+                        orb_rect,
+                        Rounding::same(9.0),
+                        Stroke::new(1.0_f32, if ambi_on { TEXT_PRIMARY } else { BORDER_STRONG }),
+                    );
+
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.pick(
+                                    "AMBILIGHT · СИНХРОНИЗАЦИЯ С ЭКРАНОМ",
+                                    "AMBILIGHT · SCREEN SYNC",
+                                ))
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(TEXT_PRIMARY)
+                                .strong(),
+                            );
+                            mini_tag(ui, "Ctrl+Alt+E");
+                        });
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "Нативный GDI-захват (<0.5 мс/кадр, 0 просадок FPS) с зонами и LED-гаммой",
+                                "Native GDI capture (<0.5 ms/frame, zero FPS drop) with zones & LED gamma",
+                            ))
+                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let txt = if ambi_on {
+                            lang.pick("Остановить", "Stop")
+                        } else {
+                            lang.pick("Запустить", "Start")
+                        };
+                        if primary_toggle_btn(ui, txt, ambi_on) {
+                            let _ = self.cmd_tx.send(LedCmd::ToggleMode(LedMode::Ambilight));
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // Zone picker row
+                let mut ambi = settings.ambilight.clone();
+                let mut ambi_changed = false;
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick("Зона:", "Zone:"))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                    for z in AmbilightZone::ALL {
+                        if pill_option(ui, z.label(lang), ambi.zone == z) {
+                            ambi.zone = z;
+                            ambi_changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // Algorithm + Monitor + Black Bars row
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick("Режим:", "Algo:"))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                    for a in AmbilightAlgo::ALL {
+                        if pill_option(ui, a.label(lang), ambi.algo == a) {
+                            ambi.algo = a;
+                            ambi_changed = true;
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(lang.pick("Монитор:", "Display:"))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                    if pill_option(ui, lang.pick("Основной", "Primary"), ambi.monitor_index == -1) {
+                        ambi.monitor_index = -1;
+                        ambi_changed = true;
+                    }
+                    if monitors.len() > 1 {
+                        if pill_option(ui, lang.pick("Все", "All"), ambi.monitor_index == -2) {
+                            ambi.monitor_index = -2;
+                            ambi_changed = true;
+                        }
+                        for m in &monitors {
+                            let lbl = format!("#{}", m.index + 1);
+                            if pill_option(ui, &lbl, ambi.monitor_index == m.index) {
+                                ambi.monitor_index = m.index;
+                                ambi_changed = true;
+                            }
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    if pill_option(
+                        ui,
+                        lang.pick("Игнор чёрных полос", "Skip black bars"),
+                        ambi.ignore_black_bars,
+                    ) {
+                        ambi.ignore_black_bars = !ambi.ignore_black_bars;
+                        ambi_changed = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // Sliders 2x2 + Dark floor
+                ui.columns(2, |cols| {
+                    // FPS
+                    let mut fps_f = (ambi.fps as f32 - 4.0) / 20.0;
+                    if labeled_mono_slider(
+                        &mut cols[0],
+                        lang.pick("Частота (FPS)", "Refresh Rate (FPS)"),
+                        &format!("{} Hz", ambi.fps),
+                        &mut fps_f,
+                    ) {
+                        ambi.fps = (4.0 + fps_f * 20.0).round().clamp(4.0, 24.0) as u8;
+                        ambi_changed = true;
+                    }
+                    cols[0].add_space(6.0);
+
+                    // Saturation
+                    let mut sat_f = (ambi.saturation_boost - 0.8) / 1.4;
+                    if labeled_mono_slider(
+                        &mut cols[0],
+                        lang.pick("Насыщенность", "Saturation Boost"),
+                        &format!("{:.2}x", ambi.saturation_boost),
+                        &mut sat_f,
+                    ) {
+                        ambi.saturation_boost = (0.8 + sat_f * 1.4).clamp(0.8, 2.2);
+                        ambi_changed = true;
+                    }
+                    cols[0].add_space(6.0);
+
+                    // Dark floor
+                    let mut min_f = ambi.min_brightness as f32 / 50.0;
+                    if labeled_mono_slider(
+                        &mut cols[0],
+                        lang.pick("Мин. яркость в темноте", "Dark Scene Floor"),
+                        &format!("{}%", ambi.min_brightness),
+                        &mut min_f,
+                    ) {
+                        ambi.min_brightness = (min_f * 50.0).round().clamp(0.0, 50.0) as u8;
+                        ambi_changed = true;
+                    }
+
+                    // Smoothing
+                    let mut sm_f = (ambi.smoothing - 0.05) / 0.83;
+                    if labeled_mono_slider(
+                        &mut cols[1],
+                        lang.pick("Плавность переходов", "Transition Smoothing"),
+                        &format!("{}%", (ambi.smoothing * 100.0).round() as u32),
+                        &mut sm_f,
+                    ) {
+                        ambi.smoothing = (0.05 + sm_f * 0.83).clamp(0.05, 0.88);
+                        ambi_changed = true;
+                    }
+                    cols[1].add_space(6.0);
+
+                    // LED Gamma
+                    let mut gm_f = (ambi.gamma - 0.6) / 1.6;
+                    if labeled_mono_slider(
+                        &mut cols[1],
+                        lang.pick("Гамма LED (точность цвета)", "LED Gamma Correction"),
+                        &format!("{:.2}", ambi.gamma),
+                        &mut gm_f,
+                    ) {
+                        ambi.gamma = (0.6 + gm_f * 1.6).clamp(0.6, 2.2);
+                        ambi_changed = true;
+                    }
+                });
+
+                if ambi_changed {
+                    if let Ok(mut s) = self.shared.settings.lock() {
+                        s.ambilight = ambi;
+                        s.save();
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // === WASAPI LOOPBACK FFT MUSIC SYNC CARD ===
+            mono_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Live 4-bar monochrome spectrum indicator
+                    draw_mono_audio_bars(ui, &snap.audio, music_on);
+
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.pick(
+                                    "ЦВЕТОМУЗЫКА · WASAPI LOOPBACK FFT",
+                                    "MUSIC SYNC · WASAPI LOOPBACK FFT",
+                                ))
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(TEXT_PRIMARY)
+                                .strong(),
+                            );
+                            mini_tag(ui, "Ctrl+Alt+B");
+                            if music_on && !snap.audio_device_name.is_empty() {
+                                mini_tag(ui, if snap.audio.is_fft { "FFT" } else { "PEAK" });
+                            }
+                        });
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "Захват системного звука без микрофона с автоподстройкой громкости (AGC) и переподхватом вывода",
+                                "System audio loopback (no mic) with 1024-pt FFT, auto-gain (AGC) & auto device tracking",
+                            ))
+                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let txt = if music_on {
+                            lang.pick("Остановить", "Stop")
+                        } else {
+                            lang.pick("Запустить", "Start")
+                        };
+                        if primary_toggle_btn(ui, txt, music_on) {
+                            let _ = self.cmd_tx.send(LedCmd::ToggleMode(LedMode::Music));
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                let mut mcfg = settings.music.clone();
+                let mut m_changed = false;
+
+                // Styles + AGC toggle
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick("Стиль:", "Style:"))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                    for st_opt in MusicStyle::ALL {
+                        if pill_option(ui, st_opt.title(lang), mcfg.style == st_opt) {
+                            mcfg.style = st_opt;
+                            m_changed = true;
+                        }
+                    }
+                    ui.add_space(10.0);
+                    if pill_option(
+                        ui,
+                        lang.pick("Авто-усиление (AGC)", "Auto-Gain (AGC)"),
+                        mcfg.auto_gain,
+                    ) {
+                        mcfg.auto_gain = !mcfg.auto_gain;
+                        m_changed = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                ui.columns(2, |cols| {
+                    let mut sens_f = (mcfg.sensitivity - 0.4) / 2.6;
+                    if labeled_mono_slider(
+                        &mut cols[0],
+                        lang.pick("Чувствительность", "Sensitivity"),
+                        &format!("{:.2}x", mcfg.sensitivity),
+                        &mut sens_f,
+                    ) {
+                        mcfg.sensitivity = (0.4 + sens_f * 2.6).clamp(0.4, 3.0);
+                        m_changed = true;
+                    }
+                    cols[0].add_space(6.0);
+
+                    let mut atk_f = (mcfg.attack - 0.35) / 0.63;
+                    if labeled_mono_slider(
+                        &mut cols[0],
+                        lang.pick("Атака (резкость удара)", "Beat Attack"),
+                        &format!("{}%", (mcfg.attack * 100.0).round() as u32),
+                        &mut atk_f,
+                    ) {
+                        mcfg.attack = (0.35 + atk_f * 0.63).clamp(0.35, 0.98);
+                        m_changed = true;
+                    }
+
+                    let mut rel_f = (mcfg.release - 0.10) / 0.75;
+                    if labeled_mono_slider(
+                        &mut cols[1],
+                        lang.pick("Плавность спада", "Decay Smoothing"),
+                        &format!("{}%", (mcfg.release * 100.0).round() as u32),
+                        &mut rel_f,
+                    ) {
+                        mcfg.release = (0.10 + rel_f * 0.75).clamp(0.10, 0.85);
+                        m_changed = true;
+                    }
+                    cols[1].add_space(6.0);
+
+                    let mut min_f = mcfg.min_brightness as f32 / 45.0;
+                    if labeled_mono_slider(
+                        &mut cols[1],
+                        lang.pick("Фон в тишине", "Silence Floor"),
+                        &format!("{}%", mcfg.min_brightness),
+                        &mut min_f,
+                    ) {
+                        mcfg.min_brightness = (min_f * 45.0).round().clamp(0.0, 45.0) as u8;
+                        m_changed = true;
+                    }
+                });
+
+                if m_changed {
+                    if let Ok(mut s) = self.shared.settings.lock() {
+                        s.music = mcfg;
+                        s.save();
+                    }
+                }
+            });
+        });
+    }
+
+    // =========================================================================
+    // TAB 4: DEVICES (Saved Strips + Safe Read-Only BLE Scanner)
+    // =========================================================================
+
+    fn render_devices_tab(&mut self, ui: &mut egui::Ui, snap: &BleSnapshot, settings: &LedSettings) {
+        let lang = settings.lang;
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Saved Devices Card
+            mono_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick("СОХРАНЁННЫЕ ЛЕНТЫ", "SAVED STRIPS"))
+                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "Подключается только к включённым здесь устройствам — чужие ленты не трогает",
+                                "Only connects to enabled strips here — ignores other strips nearby",
+                            ))
+                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let scan_lbl = if snap.scanning {
+                            lang.pick("Сканирую…", "Scanning…")
+                        } else {
+                            lang.pick("Сканировать BLE", "Scan Bluetooth")
+                        };
+                        if primary_pill_btn(ui, scan_lbl, !snap.scanning) {
+                            let _ = self.cmd_tx.send(LedCmd::ScanBle);
+                        }
+                        if ghost_btn(ui, lang.pick("Откл.", "Disconnect"), snap.connected) {
+                            let _ = self.cmd_tx.send(LedCmd::DisconnectAll);
+                        }
+                        if ghost_btn(
+                            ui,
+                            lang.pick("Подкл.", "Connect"),
+                            !settings.devices.is_empty(),
+                        ) {
+                            let _ = self.cmd_tx.send(LedCmd::ConnectAll);
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                if snap.devices.is_empty() {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "Список пуст. Нажми «Сканировать BLE» (убедись, что лента не занята телефоном).",
+                            "No saved strips yet. Click Scan Bluetooth (make sure the strip is disconnected from your phone app).",
+                        ))
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .color(TEXT_MUTED),
+                    );
+                } else {
+                    let mut reload = false;
+                    let mut delete_addr: Option<String> = None;
+
+                    for dev in &snap.devices {
+                        Frame::none()
+                            .fill(BG_SURFACE)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if dev.connected {
+                                    BORDER_STRONG
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .rounding(Rounding::same(9.0))
+                            .inner_margin(Margin::symmetric(12.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (dr, _) =
+                                        ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        dr.center(),
+                                        3.5,
+                                        if dev.connected {
+                                            TEXT_PRIMARY
+                                        } else if dev.connecting {
+                                            TEXT_SECONDARY
+                                        } else {
+                                            TEXT_MUTED
+                                        },
+                                    );
+
+                                    ui.vertical(|ui| {
+                                        if self.renaming_addr.as_deref() == Some(dev.address.as_str()) {
+                                            ui.horizontal(|ui| {
+                                                let resp = ui.add(
+                                                    egui::TextEdit::singleline(&mut self.rename_buf)
+                                                        .desired_width(140.0),
+                                                );
+                                                if ghost_btn(ui, "OK", true)
+                                                    || (resp.lost_focus()
+                                                        && ui.input(|i| i.key_pressed(Key::Enter)))
+                                                {
+                                                    let next_name = self.rename_buf.trim().to_string();
+                                                    if !next_name.is_empty() {
+                                                        if let Ok(mut s) = self.shared.settings.lock() {
+                                                            if let Some(item) = s
+                                                                .devices
+                                                                .iter_mut()
+                                                                .find(|x| x.address.eq_ignore_ascii_case(&dev.address))
+                                                            {
+                                                                item.name = next_name;
+                                                            }
+                                                            s.save();
+                                                        }
+                                                        reload = true;
+                                                    }
+                                                    self.renaming_addr = None;
+                                                }
+                                            });
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&dev.name)
+                                                        .font(FontId::new(13.0, FontFamily::Proportional))
+                                                        .color(TEXT_PRIMARY)
+                                                        .strong(),
+                                                );
+                                                let st_tag = if dev.connected {
+                                                    lang.pick("CONNECTED", "CONNECTED")
+                                                } else if dev.connecting {
+                                                    "..."
+                                                } else {
+                                                    "OFFLINE"
+                                                };
+                                                mini_tag(ui, st_tag);
+                                            });
+                                        }
+
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}  {}",
+                                                dev.address,
+                                                if dev.ble_name.is_empty() {
+                                                    ""
+                                                } else {
+                                                    &dev.ble_name
+                                                }
+                                            ))
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .color(TEXT_MUTED),
+                                        );
+                                    });
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ghost_btn(ui, "×", true) {
+                                            delete_addr = Some(dev.address.clone());
+                                        }
+
+                                        if pill_option(
+                                            ui,
+                                            if dev.enabled { "ON" } else { "OFF" },
+                                            dev.enabled,
+                                        ) {
+                                            if let Ok(mut s) = self.shared.settings.lock() {
+                                                if let Some(item) = s
+                                                    .devices
+                                                    .iter_mut()
+                                                    .find(|x| x.address.eq_ignore_ascii_case(&dev.address))
+                                                {
+                                                    item.enabled = !item.enabled;
+                                                }
+                                                s.save();
+                                            }
+                                            reload = true;
+                                        }
+
+                                        if ghost_btn(ui, lang.pick("Имя", "Rename"), true) {
+                                            self.renaming_addr = Some(dev.address.clone());
+                                            self.rename_buf = dev.name.clone();
+                                        }
+
+                                        if ghost_btn(ui, lang.pick("Мигнуть", "Blink"), true) {
+                                            let _ = self
+                                                .cmd_tx
+                                                .send(LedCmd::IdentifyDevice(dev.address.clone()));
+                                        }
+
+                                        // Cycle RGB channel order (RGB/RBG/GRB/GBR/BRG/BGR)
+                                        if ghost_btn(ui, dev.rgb_order.as_str(), true) {
+                                            let cur_idx = ChannelOrder::ALL
+                                                .iter()
+                                                .position(|o| *o == dev.rgb_order)
+                                                .unwrap_or(0);
+                                            let next_ord =
+                                                ChannelOrder::ALL[(cur_idx + 1) % ChannelOrder::ALL.len()];
+                                            if let Ok(mut s) = self.shared.settings.lock() {
+                                                if let Some(item) = s
+                                                    .devices
+                                                    .iter_mut()
+                                                    .find(|x| x.address.eq_ignore_ascii_case(&dev.address))
+                                                {
+                                                    item.rgb_order = next_ord;
+                                                }
+                                                s.save();
+                                            }
+                                            self.show_toast(format!(
+                                                "{}: {}",
+                                                lang.pick("Порядок каналов", "Channel order"),
+                                                next_ord.as_str()
+                                            ));
+                                            reload = true;
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+
+                    if let Some(addr) = delete_addr {
+                        if let Ok(mut s) = self.shared.settings.lock() {
+                            s.devices.retain(|d| !d.address.eq_ignore_ascii_case(&addr));
+                            s.save();
+                        }
+                        reload = true;
+                    }
+                    if reload {
+                        let _ = self.cmd_tx.send(LedCmd::ReloadDevices);
+                    }
+                }
+            });
+
+            // Scanned Nearby Devices Card
+            if snap.scanning || !snap.scanned.is_empty() {
+                ui.add_space(12.0);
+                mono_card(ui, |ui| {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "НАЙДЕННЫЕ УСТРОЙСТВА ПОБЛИЗОСТИ",
+                            "NEARBY BLUETOOTH LE DEVICES",
+                        ))
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "Сканирование только читает эфир — команды не отправляются без нажатия «Мигнуть»",
+                            "Read-only discovery — nothing is sent until you explicitly click Blink or Add",
+                        ))
+                        .font(FontId::new(11.5, FontFamily::Proportional))
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(8.0);
+
+                    if snap.scanning {
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "Идёт 5-секундное сканирование Bluetooth LE…",
+                                "Scanning nearby Bluetooth LE devices (5s)…",
+                            ))
+                            .font(FontId::new(12.0, FontFamily::Monospace))
+                            .color(TEXT_SECONDARY),
+                        );
+                    } else {
+                        let saved_addrs: Vec<String> = settings
+                            .devices
+                            .iter()
+                            .map(|d| d.address.to_uppercase())
+                            .collect();
+
+                        for d in &snap.scanned {
+                            let already = saved_addrs.iter().any(|a| a == &d.address);
+                            Frame::none()
+                                .fill(BG_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(Margin::symmetric(12.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&d.name)
+                                                        .font(FontId::new(12.5, FontFamily::Proportional))
+                                                        .color(TEXT_PRIMARY)
+                                                        .strong(),
+                                                );
+                                                if d.is_lotus {
+                                                    mini_tag(ui, "LOTUS / ELK");
+                                                }
+                                                mini_tag(ui, &format!("{} dBm", d.rssi));
+                                            });
+                                            ui.label(
+                                                RichText::new(&d.address)
+                                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let add_txt = if already {
+                                                lang.pick("Добавлена", "Added")
+                                            } else {
+                                                lang.pick("+ Добавить", "+ Add")
+                                            };
+                                            if primary_pill_btn(ui, add_txt, !already) {
+                                                if let Ok(mut s) = self.shared.settings.lock() {
+                                                    s.devices.push(SavedDevice {
+                                                        address: d.address.clone(),
+                                                        name: d.name.clone(),
+                                                        ble_name: d.name.clone(),
+                                                        rgb_order: ChannelOrder::RGB,
+                                                        enabled: true,
+                                                    });
+                                                    s.save();
+                                                }
+                                                let _ = self.cmd_tx.send(LedCmd::ReloadDevices);
+                                                self.show_toast(format!(
+                                                    "{}: {}",
+                                                    lang.pick("Добавлена", "Added"),
+                                                    d.name
+                                                ));
+                                            }
+                                            if d.is_lotus && ghost_btn(ui, lang.pick("Мигнуть", "Blink"), true) {
+                                                let _ = self
+                                                    .cmd_tx
+                                                    .send(LedCmd::IdentifyDevice(d.address.clone()));
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(5.0);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // =========================================================================
+    // TAB 5: SETTINGS (Sleep Timer, Language, Autostart, Hotkeys, Data)
+    // =========================================================================
+
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui, snap: &BleSnapshot, settings: &LedSettings) {
+        let lang = settings.lang;
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Sleep Timer Card
+            mono_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick("ТАЙМЕР ВЫКЛЮЧЕНИЯ", "SLEEP TIMER"))
+                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "Автоматически погасит подсветку через заданное время",
+                                "Automatically turns off all connected strips after countdown",
+                            ))
+                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let t_txt = if snap.sleep_remaining_secs > 0 {
+                            format_timer_short(snap.sleep_remaining_secs)
+                        } else {
+                            lang.pick("Выкл", "Off").to_string()
+                        };
+                        ui.label(
+                            RichText::new(t_txt)
+                                .font(FontId::new(14.0, FontFamily::Monospace))
+                                .color(TEXT_PRIMARY)
+                                .strong(),
+                        );
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (mins, lbl) in [
+                        (15, lang.pick("15 мин", "15m")),
+                        (30, lang.pick("30 мин", "30m")),
+                        (60, lang.pick("1 час", "1h")),
+                        (90, lang.pick("1.5 ч", "1.5h")),
+                        (120, lang.pick("2 часа", "2h")),
+                        (0, lang.pick("Сброс", "Reset")),
+                    ] {
+                        if ghost_btn(ui, lbl, true) {
+                            let _ = self.cmd_tx.send(LedCmd::SetSleepTimer(mins));
+                            self.show_toast(if mins > 0 {
+                                format!("{} {}m", lang.pick("Таймер:", "Timer:"), mins)
+                            } else {
+                                lang.pick("Таймер сброшен", "Timer cleared").to_string()
+                            });
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // General & Behavior Card
+            mono_card(ui, |ui| {
+                ui.label(
+                    RichText::new(lang.pick("ОБЩИЕ НАСТРОЙКИ", "GENERAL"))
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+
+                // Language switcher
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick("Язык интерфейса", "Interface language"))
+                            .font(FontId::new(12.5, FontFamily::Proportional))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        for l in Lang::ALL {
+                            if pill_option(ui, l.display_name(), settings.lang == l) {
+                                if let Ok(mut s) = self.shared.settings.lock() {
+                                    s.lang = l;
+                                    s.save();
+                                }
+                                if let Some(ref tray) = self.tray {
+                                    tray.set_lang(l);
+                                }
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // Autostart
+                setting_toggle_row(
+                    ui,
+                    lang.pick("Автозапуск с Windows", "Start with Windows"),
+                    lang.pick(
+                        "Запуск свёрнутым в трей (--minimized) при старте системы",
+                        "Launch minimized to tray (--minimized) on Windows sign-in",
+                    ),
+                    self.autostart_cached,
+                    |next| {
+                        if set_autostart(next).is_ok() {
+                            self.autostart_cached = next;
+                        }
+                    },
+                );
+
+                let mut s_auto = settings.auto_connect;
+                let mut s_blur = settings.auto_hide_on_blur;
+                let mut s_quit_off = settings.turn_off_on_quit;
+                let mut s_hk = settings.hotkeys_enabled;
+                let mut changed = false;
+
+                setting_toggle_row(
+                    ui,
+                    lang.pick("Автоподключение Bluetooth", "Auto-connect Bluetooth"),
+                    lang.pick(
+                        "Держит постоянное быстрое соединение и восстанавливает связь",
+                        "Maintains persistent low-latency BLE connection with auto-reconnect",
+                    ),
+                    s_auto,
+                    |v| {
+                        s_auto = v;
+                        changed = true;
+                    },
+                );
+
+                setting_toggle_row(
+                    ui,
+                    lang.pick("Прятать окно при потере фокуса", "Auto-hide on blur"),
+                    lang.pick(
+                        "Скрывать окно в трей при клике мимо (если не нажата кнопка pin)",
+                        "Hide popup when clicking outside (unless pinned)",
+                    ),
+                    s_blur,
+                    |v| {
+                        s_blur = v;
+                        changed = true;
+                    },
+                );
+
+                setting_toggle_row(
+                    ui,
+                    lang.pick("Глобальные горячие клавиши", "Global hotkeys"),
+                    lang.pick(
+                        "Работают поверх игр и в свёрнутом состоянии",
+                        "Work globally over fullscreen games and while hidden",
+                    ),
+                    s_hk,
+                    |v| {
+                        s_hk = v;
+                        changed = true;
+                    },
+                );
+
+                setting_toggle_row(
+                    ui,
+                    lang.pick("Выключать ленту при выходе", "Turn off strip on quit"),
+                    lang.pick(
+                        "Отправит команду OFF перед закрытием программы",
+                        "Sends power OFF command cleanly before exiting",
+                    ),
+                    s_quit_off,
+                    |v| {
+                        s_quit_off = v;
+                        changed = true;
+                    },
+                );
+
+                if changed {
+                    if let Ok(mut s) = self.shared.settings.lock() {
+                        s.auto_connect = s_auto;
+                        s.auto_hide_on_blur = s_blur;
+                        s.turn_off_on_quit = s_quit_off;
+                        s.hotkeys_enabled = s_hk;
+                        s.save();
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // Global Hotkeys Reference Card
+            mono_card(ui, |ui| {
+                ui.label(
+                    RichText::new(lang.pick("ГОРЯЧИЕ КЛАВИШИ", "GLOBAL HOTKEYS"))
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                let items = [
+                    ("Ctrl+Alt+L", lang.pick("Вкл / Выкл подсветку", "Toggle LED power")),
+                    ("Ctrl+Alt+Shift+L", lang.pick("Показать / скрыть окно", "Show / hide window")),
+                    ("Ctrl+Alt+Up / Down", lang.pick("Яркость ±15%", "Brightness ±15%")),
+                    ("Ctrl+Alt+E", lang.pick("Вкл / Выкл Ambilight", "Toggle Ambilight")),
+                    ("Ctrl+Alt+B", lang.pick("Вкл / Выкл Цветомузыку", "Toggle Music Sync")),
+                    ("Ctrl+1..5 / Esc", lang.pick("Вкладки / скрыть окно", "Switch tabs / hide")),
+                ];
+                for r in 0..3 {
+                    ui.columns(2, |cols| {
+                        for c in 0..2 {
+                            let (k, desc) = items[r * 2 + c];
+                            Frame::none()
+                                .fill(BG_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(Rounding::same(7.0))
+                                .inner_margin(Margin::symmetric(10.0, 6.0))
+                                .show(&mut cols[c], |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(k)
+                                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(desc)
+                                                    .font(FontId::new(11.0, FontFamily::Proportional))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(5.0);
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // Footer actions
+            mono_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · v0.1.0",
+                            LedSettings::data_dir().display()
+                        ))
+                        .font(FontId::new(11.0, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let quit_ctx = ui.ctx().clone();
+                        if ghost_btn(ui, lang.pick("Выйти из monoled", "Quit monoled"), true) {
+                            self.quit_app(&quit_ctx);
+                        }
+                        if ghost_btn(ui, lang.pick("Папка настроек", "Data folder"), true) {
+                            let dir = LedSettings::data_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    // =========================================================================
+    // CUSTOM COLOR WHEEL WIDGET
+    // =========================================================================
+
+    fn render_color_wheel(
+        &self,
+        ui: &mut egui::Ui,
+        size: f32,
+        cur_rgb: (u8, u8, u8),
+    ) -> Option<(u8, u8, u8, bool)> {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
+        let center = rect.center();
+        let radius = size * 0.5;
+
+        if let Some(ref tex) = self.wheel_tex {
+            ui.painter().image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+
+        // Crisp subtle zinc border ring
+        ui.painter()
+            .circle_stroke(center, radius - 0.5, Stroke::new(1.0_f32, BORDER_STRONG));
+
+        let (h, s, _) = rgb_to_hsv(cur_rgb.0, cur_rgb.1, cur_rgb.2);
+        let angle = h * std::f32::consts::TAU;
+        let handle_pos = egui::pos2(
+            center.x + angle.cos() * (s * (radius - 2.0)),
+            center.y + angle.sin() * (s * (radius - 2.0)),
+        );
+
+        ui.painter().circle_filled(
+            handle_pos,
+            8.0,
+            Color32::from_rgb(cur_rgb.0, cur_rgb.1, cur_rgb.2),
+        );
+        ui.painter()
+            .circle_stroke(handle_pos, 9.0, Stroke::new(2.0_f32, BG_CANVAS));
+        ui.painter()
+            .circle_stroke(handle_pos, 7.5, Stroke::new(2.0_f32, TEXT_PRIMARY));
+
+        let active_drag = resp.dragged() || resp.clicked();
+        let released = resp.drag_stopped() || resp.clicked();
+
+        if active_drag || released {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let dx = pos.x - center.x;
+                let dy = pos.y - center.y;
+                let dist = dx.hypot(dy).min(radius);
+                let nh = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
+                let ns = (dist / radius).clamp(0.0, 1.0);
+                let (r, g, b) = hsv_to_rgb(nh, ns, 1.0);
+                return Some((r, g, b, released));
+            }
+        }
+        None
+    }
+}
+
+impl eframe::App for MonoledApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_events_and_tray(ctx);
+
+        // Automated screenshot capture mode (used for GitHub README preview)
+        if let Some(ref shot_path) = self.screenshot_path.clone() {
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(img) = captured {
+                save_color_image_png(&img, shot_path);
+                self.quit_app(ctx);
+                return;
+            }
+            if !self.screenshot_requested {
+                let connected = self
+                    .shared
+                    .snapshot
+                    .lock()
+                    .map(|s| s.connected)
+                    .unwrap_or(false);
+                let elapsed = self.screenshot_started.elapsed();
+                let ready = if self.screenshot_wait_ble {
+                    (connected && elapsed >= Duration::from_millis(500))
+                        || elapsed >= Duration::from_secs(7)
+                } else {
+                    elapsed >= Duration::from_millis(350)
+                };
+                if ready {
+                    self.screenshot_requested = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Screenshot);
+                }
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.set_visible(ctx, false);
+        }
+
+        let mut is_vis = self.shared.visible.load(Ordering::Relaxed);
+        let is_pinned = self.shared.pinned.load(Ordering::Relaxed);
+
+        if self.startup_stage == 0 {
+            self.startup_stage = 1;
+            ctx.request_repaint();
+        } else if self.startup_stage == 1 {
+            self.startup_stage = 2;
+            if self.hide_after_first_frame {
+                self.set_visible(ctx, false);
+                is_vis = false;
+            } else {
+                show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
+                self.shown_at = Instant::now();
+                self.dwm_applied = false;
+            }
+        }
+
+        if is_vis && !self.dwm_applied {
+            apply_dwm_style(self.hwnd);
+            self.dwm_applied = true;
+        }
+
+        if is_vis && self.screenshot_path.is_none() {
+            let auto_hide = self
+                .shared
+                .settings
+                .lock()
+                .map(|s| s.auto_hide_on_blur)
+                .unwrap_or(false);
+            if auto_hide && !is_pinned && self.shown_at.elapsed() > Duration::from_millis(380) {
+                let fg = get_foreground_hwnd();
+                if fg != 0 && fg != self.hwnd {
+                    self.set_visible(ctx, false);
+                    is_vis = false;
+                }
+            }
+        }
+
+        if is_vis {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.set_visible(ctx, false);
+                is_vis = false;
+            } else {
+                ctx.input(|i| {
+                    if i.modifiers.ctrl {
+                        if i.key_pressed(Key::Num1) {
+                            self.tab = Tab::Light;
+                        } else if i.key_pressed(Key::Num2) {
+                            self.tab = Tab::Effects;
+                        } else if i.key_pressed(Key::Num3) {
+                            self.tab = Tab::Sync;
+                        } else if i.key_pressed(Key::Num4) {
+                            self.tab = Tab::Devices;
+                        } else if i.key_pressed(Key::Num5) {
+                            self.tab = Tab::Settings;
+                        }
+                    }
+                });
+            }
+            handle_frameless_resize(ctx);
+        }
+
+        if !is_vis {
+            return;
+        }
+
+        if let Some((_, t)) = &self.status_toast {
+            if t.elapsed() > Duration::from_secs(3) {
+                self.status_toast = None;
+            }
+        }
+
+        let snap = self
+            .shared
+            .snapshot
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let settings = self
+            .shared
+            .settings
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+
+        self.render_top_bar(ctx, &snap, &settings);
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::none()
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(16.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                match self.tab {
+                    Tab::Light => self.render_light_tab(ui, &snap, &settings),
+                    Tab::Effects => self.render_effects_tab(ui, &settings),
+                    Tab::Sync => self.render_sync_tab(ui, &snap, &settings),
+                    Tab::Devices => self.render_devices_tab(ui, &snap, &settings),
+                    Tab::Settings => self.render_settings_tab(ui, &snap, &settings),
+                }
+
+                if let Some((ref msg, _)) = self.status_toast {
+                    let screen = ctx.screen_rect();
+                    egui::Area::new(Id::new("monoled_toast"))
+                        .fixed_pos(egui::pos2(screen.right() - 250.0, screen.bottom() - 44.0))
+                        .show(ctx, |ui| {
+                            Frame::none()
+                                .fill(TEXT_PRIMARY)
+                                .rounding(Rounding::same(7.0))
+                                .inner_margin(Margin::symmetric(12.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(msg)
+                                            .font(FontId::new(11.5, FontFamily::Proportional))
+                                            .color(BG_CANVAS),
+                                    );
+                                });
+                        });
+                }
+            });
+
+        // Fast repaint during live animations/sync, calm refresh when idle
+        let live = settings.state.power
+            && matches!(
+                settings.state.mode,
+                LedMode::Ambilight | LedMode::Music | LedMode::SwEffect
+            );
+        ctx.request_repaint_after(Duration::from_millis(if live || snap.scanning {
+            45
+        } else {
+            250
+        }));
+    }
+}
+
+// =============================================================================
+// REUSABLE MONOCHROME WIDGETS & HELPERS
+// =============================================================================
+
+fn mono_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    Frame::none()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .rounding(Rounding::same(11.0))
+        .inner_margin(Margin::symmetric(14.0, 12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn mini_tag(ui: &mut egui::Ui, text: &str) {
+    Frame::none()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+        .rounding(Rounding::same(4.0))
+        .inner_margin(Margin::symmetric(5.0, 1.0))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .font(FontId::new(9.5, FontFamily::Monospace))
+                    .color(TEXT_SECONDARY),
+            );
+        });
+}
+
+fn primary_pill_btn(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .font(FontId::new(11.5, FontFamily::Proportional))
+            .color(if enabled { BG_CANVAS } else { TEXT_MUTED })
+            .strong(),
+    )
+    .fill(if enabled { TEXT_PRIMARY } else { BG_SURFACE })
+    .stroke(Stroke::new(1.0_f32, if enabled { TEXT_PRIMARY } else { BORDER_SUBTLE }))
+    .rounding(Rounding::same(7.0))
+    .min_size(Vec2::new(0.0, 26.0));
+    ui.add_enabled(enabled, btn).clicked()
+}
+
+fn primary_toggle_btn(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .font(FontId::new(12.0, FontFamily::Proportional))
+            .color(if active { BG_CANVAS } else { TEXT_PRIMARY })
+            .strong(),
+    )
+    .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
+    .stroke(Stroke::new(1.0_f32, if active { TEXT_PRIMARY } else { BORDER_STRONG }))
+    .rounding(Rounding::same(7.0))
+    .min_size(Vec2::new(96.0, 28.0));
+    ui.add(btn).clicked()
+}
+
+fn ghost_btn(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .font(FontId::new(11.5, FontFamily::Proportional))
+            .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
+    )
+    .fill(BG_SURFACE)
+    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+    .rounding(Rounding::same(6.0))
+    .min_size(Vec2::new(0.0, 25.0));
+    ui.add_enabled(enabled, btn).clicked()
+}
+
+fn pill_option(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .font(FontId::new(11.0, FontFamily::Proportional))
+            .color(if active { BG_CANVAS } else { TEXT_SECONDARY }),
+    )
+    .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
+    .stroke(Stroke::new(1.0_f32, if active { TEXT_PRIMARY } else { BORDER_SUBTLE }))
+    .rounding(Rounding::same(6.0))
+    .min_size(Vec2::new(0.0, 23.0));
+    ui.add(btn).clicked()
+}
+
+fn setting_toggle_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    desc: &str,
+    value: bool,
+    on_toggle: impl FnOnce(bool),
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(title)
+                    .font(FontId::new(12.5, FontFamily::Proportional))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                RichText::new(desc)
+                    .font(FontId::new(11.0, FontFamily::Proportional))
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if pill_option(ui, if value { "ON" } else { "OFF" }, value) {
+                on_toggle(!value);
+            }
+        });
+    });
+    ui.add_space(6.0);
+}
+
+fn labeled_mono_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    value_text: &str,
+    value_01: &mut f32,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .font(FontId::new(11.5, FontFamily::Proportional))
+                .color(TEXT_SECONDARY),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(value_text)
+                    .font(FontId::new(11.5, FontFamily::Monospace))
+                    .color(TEXT_PRIMARY),
+            );
+        });
+    });
+    let w = ui.available_width();
+    let (ch, _) = monochrome_slider(ui, value_01, w, None);
+    ch
+}
+
+/// Exact monomix-style custom monochrome slider with optional subtle tint endpoints.
+fn monochrome_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    width: f32,
+    tint_ends: Option<(Color32, Color32)>,
+) -> (bool, bool) {
+    let height = 20.0;
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width.max(60.0), height), Sense::click_and_drag());
+
+    let mut changed = false;
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let pad = 6.0;
+            let usable = (rect.width() - pad * 2.0).max(1.0);
+            let next = ((pos.x - (rect.left() + pad)) / usable).clamp(0.0, 1.0);
+            if (next - *value).abs() > 0.002 {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+    let released = resp.drag_stopped() || resp.clicked();
+
+    let track_h = 5.0;
+    let pad = 6.0;
+    let track_rect = Rect::from_min_max(
+        egui::pos2(rect.left() + pad, rect.center().y - track_h * 0.5),
+        egui::pos2(rect.right() - pad, rect.center().y + track_h * 0.5),
+    );
+    ui.painter()
+        .rect_filled(track_rect, Rounding::same(2.5), BAR_EMPTY);
+
+    if let Some((left_c, right_c)) = tint_ends {
+        // Subtle 12-segment warm-to-cool kelvin preview inside track
+        let segs = 12;
+        let seg_w = track_rect.width() / segs as f32;
+        for i in 0..segs {
+            let t = i as f32 / (segs - 1) as f32;
+            let c = Color32::from_rgb(
+                (left_c.r() as f32 * (1.0 - t) + right_c.r() as f32 * t) as u8,
+                (left_c.g() as f32 * (1.0 - t) + right_c.g() as f32 * t) as u8,
+                (left_c.b() as f32 * (1.0 - t) + right_c.b() as f32 * t) as u8,
+            );
+            let sr = Rect::from_min_size(
+                egui::pos2(track_rect.left() + seg_w * i as f32, track_rect.top() + 1.0),
+                Vec2::new(seg_w + 0.5, 3.0),
+            );
+            ui.painter().rect_filled(sr, Rounding::same(1.5), c);
+        }
+    } else {
+        let frac = value.clamp(0.0, 1.0);
+        let fill_rect = Rect::from_min_size(
+            egui::pos2(track_rect.left(), track_rect.center().y - 1.5),
+            Vec2::new(track_rect.width() * frac, 3.0),
+        );
+        ui.painter()
+            .rect_filled(fill_rect, Rounding::same(1.5), Color32::from_rgb(225, 225, 232));
+    }
+
+    let frac = value.clamp(0.0, 1.0);
+    let thumb_x = track_rect.left() + track_rect.width() * frac;
+    let thumb_r = if resp.hovered() || resp.dragged() {
+        6.2
+    } else {
+        5.2
+    };
+    ui.painter()
+        .circle_filled(egui::pos2(thumb_x, track_rect.center().y), thumb_r, TEXT_PRIMARY);
+
+    (changed, released)
+}
+
+fn draw_mono_audio_bars(ui: &mut egui::Ui, audio: &crate::model::AudioMetrics, active: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(66.0, 34.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, Rounding::same(8.0), BG_SURFACE);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, BORDER_SUBTLE));
+
+    let vals = if active {
+        [audio.level, audio.bass, audio.mid, audio.treble]
+    } else {
+        [0.12, 0.12, 0.12, 0.12]
+    };
+
+    let inner = rect.shrink(6.0);
+    let gap = 4.0;
+    let bar_w = (inner.width() - gap * 3.0) / 4.0;
+    for (i, v) in vals.iter().enumerate() {
+        let bx = inner.left() + i as f32 * (bar_w + gap);
+        let track = Rect::from_min_size(egui::pos2(bx, inner.top()), Vec2::new(bar_w, inner.height()));
+        ui.painter().rect_filled(track, Rounding::same(2.0), BAR_EMPTY);
+
+        let fh = (inner.height() * v.clamp(0.08, 1.0)).max(3.0);
+        let fill = Rect::from_min_size(
+            egui::pos2(bx, inner.bottom() - fh),
+            Vec2::new(bar_w, fh),
+        );
+        ui.painter().rect_filled(
+            fill,
+            Rounding::same(2.0),
+            if active { TEXT_PRIMARY } else { TEXT_MUTED },
+        );
+    }
+}
+
+fn build_color_wheel_texture(ctx: &egui::Context, px: usize) -> TextureHandle {
+    let r = px as f32 * 0.5;
+    let mut pixels = vec![Color32::TRANSPARENT; px * px];
+    for y in 0..px {
+        for x in 0..px {
+            let dx = x as f32 - r + 0.5;
+            let dy = y as f32 - r + 0.5;
+            let dist = dx.hypot(dy);
+            if dist <= r {
+                let h = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
+                let s = (dist / r).clamp(0.0, 1.0);
+                let (cr, cg, cb) = hsv_to_rgb(h, s, 1.0);
+                let alpha = ((r - dist) / 1.8).clamp(0.0, 1.0);
+                pixels[y * px + x] =
+                    Color32::from_rgba_unmultiplied(cr, cg, cb, (alpha * 255.0) as u8);
+            }
+        }
+    }
+    let img = ColorImage {
+        size: [px, px],
+        pixels,
+    };
+    ctx.load_texture("monoled_color_wheel", img, TextureOptions::LINEAR)
+}
+
+fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let clean = s.trim().trim_start_matches('#');
+    if clean.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(clean, 16).ok()?;
+    Some((((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8))
+}
+
+fn format_timer_short(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{}:{:02}:{:02}", h, m, s)
+    } else {
+        format!("{:02}:{:02}", m, s)
+    }
+}
+
+fn save_color_image_png(img: &ColorImage, path: &str) {
+    // Minimal uncompressed/stored PNG encoder (zero external image crate needed!)
+    let w = img.size[0] as u32;
+    let h = img.size[1] as u32;
+    let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0); // filter type None
+        for x in 0..w as usize {
+            let c = img.pixels[y * w as usize + x];
+            raw.push(c.r());
+            raw.push(c.g());
+            raw.push(c.b());
+            raw.push(c.a());
+        }
+    }
+    let png = encode_uncompressed_png(w, h, &raw);
+    let _ = std::fs::write(path, png);
+}
+
+fn encode_uncompressed_png(w: u32, h: u32, scanlines: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let mut a: u32 = 1;
+        let mut b: u32 = 0;
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    fn write_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    write_chunk(&mut out, b"IHDR", &ihdr);
+
+    // Zlib stored blocks (no compression, universally valid)
+    let mut zlib = Vec::new();
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < scanlines.len() {
+        let chunk_len = (scanlines.len() - offset).min(65535);
+        let is_last = offset + chunk_len >= scanlines.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&scanlines[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    zlib.extend_from_slice(&adler32(scanlines).to_be_bytes());
+    write_chunk(&mut out, b"IDAT", &zlib);
+    write_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn configure_fonts_and_style(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "inter".to_owned(),
+        FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "jetbrains".to_owned(),
+        FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")).into(),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "inter".to_owned());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "jetbrains".to_owned());
+    ctx.set_fonts(fonts);
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = BG_CANVAS;
+    visuals.panel_fill = BG_CANVAS;
+    visuals.extreme_bg_color = BG_CARD;
+    visuals.faint_bg_color = BG_SURFACE;
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.widgets.noninteractive.bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
+    visuals.widgets.inactive.bg_fill = BG_SURFACE;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_fill = BG_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(45, 45, 52);
+    visuals.selection.bg_fill = Color32::from_rgb(240, 240, 245);
+    visuals.selection.stroke = Stroke::new(1.0_f32, BG_CANVAS);
+    visuals.window_rounding = Rounding::same(12.0);
+    ctx.set_visuals(visuals);
+}
+
+fn handle_frameless_resize(ctx: &egui::Context) {
+    let rect = ctx.screen_rect();
+    let border = 6.0;
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    let primary_down = ctx.input(|i| i.pointer.primary_pressed());
+
+    if let Some(pos) = pointer_pos {
+        let left = pos.x < rect.left() + border;
+        let right = pos.x > rect.right() - border;
+        let top = pos.y < rect.top() + border;
+        let bottom = pos.y > rect.bottom() - border;
+
+        let dir = match (left, right, top, bottom) {
+            (true, false, true, false) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe)),
+            (false, true, true, false) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw)),
+            (true, false, false, true) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw)),
+            (false, true, false, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe)),
+            (true, false, false, false) => Some((ResizeDirection::West, CursorIcon::ResizeHorizontal)),
+            (false, true, false, false) => Some((ResizeDirection::East, CursorIcon::ResizeHorizontal)),
+            (false, false, true, false) => Some((ResizeDirection::North, CursorIcon::ResizeVertical)),
+            (false, false, false, true) => Some((ResizeDirection::South, CursorIcon::ResizeVertical)),
+            _ => None,
+        };
+
+        if let Some((resize_dir, cursor)) = dir {
+            ctx.set_cursor_icon(cursor);
+            if primary_down {
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
+            }
+        }
+    }
+}
