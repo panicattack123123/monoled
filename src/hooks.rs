@@ -29,6 +29,7 @@ const HK_BR_DOWN: i32 = 4;
 const HK_AMBILIGHT: i32 = 5;
 const HK_MUSIC: i32 = 6;
 
+const WM_APP_RELOAD_HOTKEYS: u32 = WM_APP + 1;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
 
 struct HookCtx {
@@ -83,15 +84,7 @@ pub fn spawn_hooks(shared: Arc<LedShared>, cmd_tx: Sender<LedCmd>, egui_ctx: egu
         }
 
         shared.hook_hwnd.store(hwnd as isize, Ordering::Relaxed);
-        let ca = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-        let cas = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
-
-        let _ = RegisterHotKey(hwnd, HK_POWER, ca, b'L' as u32);
-        let _ = RegisterHotKey(hwnd, HK_POPUP, cas, b'L' as u32);
-        let _ = RegisterHotKey(hwnd, HK_BR_UP, ca, VK_UP as u32);
-        let _ = RegisterHotKey(hwnd, HK_BR_DOWN, ca, VK_DOWN as u32);
-        let _ = RegisterHotKey(hwnd, HK_AMBILIGHT, ca, b'E' as u32);
-        let _ = RegisterHotKey(hwnd, HK_MUSIC, ca, b'B' as u32);
+        apply_hotkeys(hwnd, &shared);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -102,11 +95,18 @@ pub fn spawn_hooks(shared: Arc<LedShared>, cmd_tx: Sender<LedCmd>, egui_ctx: egu
             }
         }
 
-        for id in [HK_POWER, HK_POPUP, HK_BR_UP, HK_BR_DOWN, HK_AMBILIGHT, HK_MUSIC] {
-            let _ = UnregisterHotKey(hwnd, id);
-        }
+        unregister_all(hwnd);
         shared.hook_hwnd.store(0, Ordering::Relaxed);
     });
+}
+
+pub fn reload_hotkeys(shared: &LedShared) {
+    let hwnd = shared.hook_hwnd.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_APP_RELOAD_HOTKEYS, 0, 0);
+        }
+    }
 }
 
 pub fn shutdown_hooks(shared: &LedShared) {
@@ -118,12 +118,55 @@ pub fn shutdown_hooks(shared: &LedShared) {
     }
 }
 
+unsafe fn unregister_all(hwnd: HWND) {
+    for id in [HK_POWER, HK_POPUP, HK_BR_UP, HK_BR_DOWN, HK_AMBILIGHT, HK_MUSIC] {
+        let _ = UnregisterHotKey(hwnd, id);
+    }
+}
+
+unsafe fn apply_hotkeys(hwnd: HWND, shared: &LedShared) {
+    unregister_all(hwnd);
+    let (enabled, flags) = shared
+        .settings
+        .lock()
+        .map(|s| (s.hotkeys_enabled, s.hotkeys.clone()))
+        .unwrap_or_default();
+    if !enabled {
+        return;
+    }
+    let ca = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    let cas = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+    if flags.power {
+        let _ = RegisterHotKey(hwnd, HK_POWER, ca, b'L' as u32);
+    }
+    if flags.popup {
+        let _ = RegisterHotKey(hwnd, HK_POPUP, cas, b'L' as u32);
+    }
+    if flags.brightness {
+        let _ = RegisterHotKey(hwnd, HK_BR_UP, ca, VK_UP as u32);
+        let _ = RegisterHotKey(hwnd, HK_BR_DOWN, ca, VK_DOWN as u32);
+    }
+    if flags.ambilight {
+        let _ = RegisterHotKey(hwnd, HK_AMBILIGHT, ca, b'E' as u32);
+    }
+    if flags.music {
+        let _ = RegisterHotKey(hwnd, HK_MUSIC, ca, b'B' as u32);
+    }
+}
+
 unsafe extern "system" fn hook_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_APP_RELOAD_HOTKEYS {
+        if let Some(hctx) = HOOK_CTX.get() {
+            apply_hotkeys(hwnd, &hctx.shared);
+        }
+        return 0;
+    }
+
     if msg == WM_APP_SHUTDOWN {
         PostQuitMessage(0);
         return 0;

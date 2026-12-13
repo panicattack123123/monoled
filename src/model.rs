@@ -303,6 +303,32 @@ impl Default for MusicConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeyFlags {
+    #[serde(default = "default_true")]
+    pub power: bool,
+    #[serde(default = "default_true")]
+    pub popup: bool,
+    #[serde(default = "default_true")]
+    pub brightness: bool,
+    #[serde(default = "default_true")]
+    pub ambilight: bool,
+    #[serde(default = "default_true")]
+    pub music: bool,
+}
+
+impl Default for HotkeyFlags {
+    fn default() -> Self {
+        Self {
+            power: true,
+            popup: true,
+            brightness: true,
+            ambilight: true,
+            music: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedSettings {
     #[serde(default)]
     pub lang: Lang,
@@ -324,6 +350,8 @@ pub struct LedSettings {
     pub turn_off_on_quit: bool,
     #[serde(default = "default_true")]
     pub hotkeys_enabled: bool,
+    #[serde(default)]
+    pub hotkeys: HotkeyFlags,
 }
 
 impl Default for LedSettings {
@@ -339,6 +367,7 @@ impl Default for LedSettings {
             auto_hide_on_blur: false,
             turn_off_on_quit: false,
             hotkeys_enabled: true,
+            hotkeys: HotkeyFlags::default(),
         }
     }
 }

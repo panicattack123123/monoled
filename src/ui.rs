@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::engine::{spawn_engine, LedCmd, LedShared, UiEvent};
-use crate::hooks::{shutdown_hooks, spawn_hooks};
+use crate::hooks::{reload_hotkeys, shutdown_hooks, spawn_hooks};
 use crate::i18n::Lang;
 use crate::model::{
     AmbilightAlgo, AmbilightZone, BleSnapshot, ColorPreset, LedMode, LedSettings, MonitorInfoItem,
@@ -1973,6 +1973,7 @@ impl MonoledApp {
                 );
 
                 if changed {
+                    let hk_changed = s_hk != settings.hotkeys_enabled;
                     if let Ok(mut s) = self.shared.settings.lock() {
                         s.auto_connect = s_auto;
                         s.auto_hide_on_blur = s_blur;
@@ -1980,55 +1981,88 @@ impl MonoledApp {
                         s.hotkeys_enabled = s_hk;
                         s.save();
                     }
+                    if hk_changed {
+                        reload_hotkeys(&self.shared);
+                    }
                 }
             });
 
             ui.add_space(12.0);
 
-            // Global Hotkeys Reference Card
+            // Global Hotkeys Card (with master disable + individual per-bind ON/OFF switches)
             mono_card(ui, |ui| {
-                ui.label(
-                    RichText::new(lang.pick("ГОРЯЧИЕ КЛАВИШИ", "GLOBAL HOTKEYS"))
-                        .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(6.0);
-                let items = [
-                    ("Ctrl+Alt+L", lang.pick("Вкл / Выкл подсветку", "Toggle LED power")),
-                    ("Ctrl+Alt+Shift+L", lang.pick("Показать / скрыть окно", "Show / hide window")),
-                    ("Ctrl+Alt+Up / Down", lang.pick("Яркость ±15%", "Brightness ±15%")),
-                    ("Ctrl+Alt+E", lang.pick("Вкл / Выкл Ambilight", "Toggle Ambilight")),
-                    ("Ctrl+Alt+B", lang.pick("Вкл / Выкл Цветомузыку", "Toggle Music Sync")),
-                    ("Ctrl+1..5 / Esc", lang.pick("Вкладки / скрыть окно", "Switch tabs / hide")),
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick("ГОРЯЧИЕ КЛАВИШИ", "GLOBAL HOTKEYS"))
+                            .font(FontId::new(10.5, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let status = if settings.hotkeys_enabled {
+                            lang.pick("Активны (можно отключить по одному)", "Active (toggle individually)")
+                        } else {
+                            lang.pick("Все глобальные бинды сняты с Windows", "All global hotkeys unregistered")
+                        };
+                        ui.label(
+                            RichText::new(status)
+                                .font(FontId::new(10.5, FontFamily::Proportional))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+
+                let mut hk_flags = settings.hotkeys.clone();
+                let mut hk_dirty = false;
+                let master_on = settings.hotkeys_enabled;
+
+                let binds: [(&str, &str, &mut bool); 5] = [
+                    ("Ctrl+Alt+L", lang.pick("Вкл / Выкл подсветку", "Toggle LED power"), &mut hk_flags.power),
+                    ("Ctrl+Alt+Shift+L", lang.pick("Показать / скрыть окно", "Show / hide window"), &mut hk_flags.popup),
+                    ("Ctrl+Alt+Up / Down", lang.pick("Яркость ±15%", "Brightness ±15%"), &mut hk_flags.brightness),
+                    ("Ctrl+Alt+E", lang.pick("Вкл / Выкл Ambilight", "Toggle Ambilight"), &mut hk_flags.ambilight),
+                    ("Ctrl+Alt+B", lang.pick("Вкл / Выкл Цветомузыку", "Toggle Music Sync"), &mut hk_flags.music),
                 ];
-                for r in 0..3 {
-                    ui.columns(2, |cols| {
-                        for c in 0..2 {
-                            let (k, desc) = items[r * 2 + c];
-                            Frame::none()
-                                .fill(BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .rounding(Rounding::same(7.0))
-                                .inner_margin(Margin::symmetric(10.0, 6.0))
-                                .show(&mut cols[c], |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(k)
-                                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(desc)
-                                                    .font(FontId::new(11.0, FontFamily::Proportional))
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        });
+
+                for (key_txt, desc, flag) in binds {
+                    let active = master_on && *flag;
+                    Frame::none()
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(7.0))
+                        .inner_margin(Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(key_txt)
+                                        .font(FontId::new(11.0, FontFamily::Monospace))
+                                        .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(desc)
+                                        .font(FontId::new(11.5, FontFamily::Proportional))
+                                        .color(if active { TEXT_SECONDARY } else { TEXT_MUTED }),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_enabled_ui(master_on, |ui| {
+                                        if pill_option(ui, if *flag { "ON" } else { "OFF" }, active) {
+                                            *flag = !*flag;
+                                            hk_dirty = true;
+                                        }
                                     });
                                 });
-                        }
-                    });
+                            });
+                        });
                     ui.add_space(5.0);
+                }
+
+                if hk_dirty {
+                    if let Ok(mut s) = self.shared.settings.lock() {
+                        s.hotkeys = hk_flags;
+                        s.save();
+                    }
+                    reload_hotkeys(&self.shared);
                 }
             });
 
@@ -2039,7 +2073,7 @@ impl MonoledApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{} · v0.1.0",
+                            "{} · v0.1.1",
                             LedSettings::data_dir().display()
                         ))
                         .font(FontId::new(11.0, FontFamily::Monospace))
