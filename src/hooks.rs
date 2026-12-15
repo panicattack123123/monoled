@@ -1,6 +1,8 @@
-//! Global Win32 hotkeys chosen to stay conflict-free alongside monobar, monomix, and monotrack.
+//! Global Win32 hotkeys & system power/session watcher (lock screen, display off, sleep, shutdown).
+//! Hotkeys are chosen to stay conflict-free alongside monobar, monomix, and monotrack.
 
-use std::sync::atomic::Ordering;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 
@@ -12,8 +14,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WM_APP, WM_HOTKEY, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, TranslateMessage, MSG, WM_APP, WM_ENDSESSION, WM_HOTKEY,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 use crate::engine::{LedCmd, LedShared, UiEvent};
@@ -30,10 +34,84 @@ const HK_MUSIC: i32 = 6;
 const WM_APP_RELOAD_HOTKEYS: u32 = WM_APP + 1;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
 
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_SESSION_LOCK: usize = 0x7;
+const WTS_SESSION_UNLOCK: usize = 0x8;
+const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+
+const PBT_APMSUSPEND: usize = 0x0004;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
+const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WinGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+/// GUID_CONSOLE_DISPLAY_STATE = {6FE69556-704A-47A0-8F24-C28D936FDA47}
+const GUID_CONSOLE_DISPLAY_STATE: WinGuid = WinGuid {
+    data1: 0x6FE6_9556,
+    data2: 0x704A,
+    data3: 0x47A0,
+    data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
+};
+
+#[repr(C)]
+struct PowerBroadcastSetting {
+    power_setting: WinGuid,
+    data_length: u32,
+    data: [u8; 1],
+}
+
+#[link(name = "wtsapi32")]
+extern "system" {
+    fn WTSRegisterSessionNotification(hwnd: HWND, dw_flags: u32) -> i32;
+    fn WTSUnRegisterSessionNotification(hwnd: HWND) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterPowerSettingNotification(
+        h_recipient: HWND,
+        power_setting_guid: *const WinGuid,
+        flags: u32,
+    ) -> *mut c_void;
+    fn UnregisterPowerSettingNotification(handle: *mut c_void) -> i32;
+}
+
 struct HookCtx {
     shared: Arc<LedShared>,
     cmd_tx: Sender<LedCmd>,
     egui_ctx: egui::Context,
+    is_locked: AtomicBool,
+    is_display_off: AtomicBool,
+    is_sleeping: AtomicBool,
+    sent_suspend: AtomicBool,
+}
+
+impl HookCtx {
+    fn update_inactive_state(&self) {
+        let inactive = self.is_locked.load(Ordering::Relaxed)
+            || self.is_display_off.load(Ordering::Relaxed)
+            || self.is_sleeping.load(Ordering::Relaxed);
+        let was_suspended = self.sent_suspend.load(Ordering::Relaxed);
+
+        if inactive && !was_suspended {
+            self.sent_suspend.store(true, Ordering::Relaxed);
+            let _ = self.cmd_tx.send(LedCmd::SystemSuspend {
+                reason_shutdown: false,
+            });
+        } else if !inactive && was_suspended {
+            self.sent_suspend.store(false, Ordering::Relaxed);
+            let _ = self.cmd_tx.send(LedCmd::SystemResume);
+        }
+    }
 }
 
 static HOOK_CTX: OnceLock<HookCtx> = OnceLock::new();
@@ -43,6 +121,10 @@ pub fn spawn_hooks(shared: Arc<LedShared>, cmd_tx: Sender<LedCmd>, egui_ctx: egu
         shared: shared.clone(),
         cmd_tx,
         egui_ctx,
+        is_locked: AtomicBool::new(false),
+        is_display_off: AtomicBool::new(false),
+        is_sleeping: AtomicBool::new(false),
+        sent_suspend: AtomicBool::new(false),
     });
 
     std::thread::spawn(move || unsafe {
@@ -62,17 +144,19 @@ pub fn spawn_hooks(shared: Arc<LedShared>, cmd_tx: Sender<LedCmd>, egui_ctx: egu
         };
         RegisterClassW(&wc);
 
+        // Hidden unshown top-level tool window (NOT HWND_MESSAGE) so Windows delivers
+        // WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WM_QUERYENDSESSION, and WM_ENDSESSION.
         let title = to_wide("monoled_hooks");
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             cls_name.as_ptr(),
             title.as_ptr(),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            0,
-            HWND_MESSAGE,
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
             std::ptr::null(),
@@ -84,6 +168,13 @@ pub fn spawn_hooks(shared: Arc<LedShared>, cmd_tx: Sender<LedCmd>, egui_ctx: egu
         shared.hook_hwnd.store(hwnd as isize, Ordering::Relaxed);
         apply_hotkeys(hwnd, &shared);
 
+        let wts_ok = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+        let disp_notify = RegisterPowerSettingNotification(
+            hwnd,
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -93,7 +184,14 @@ pub fn spawn_hooks(shared: Arc<LedShared>, cmd_tx: Sender<LedCmd>, egui_ctx: egu
             }
         }
 
+        if !disp_notify.is_null() {
+            UnregisterPowerSettingNotification(disp_notify);
+        }
+        if wts_ok {
+            WTSUnRegisterSessionNotification(hwnd);
+        }
         unregister_all(hwnd);
+        DestroyWindow(hwnd);
         shared.hook_hwnd.store(0, Ordering::Relaxed);
     });
 }
@@ -167,6 +265,67 @@ unsafe extern "system" fn hook_wnd_proc(
 
     if msg == WM_APP_SHUTDOWN {
         PostQuitMessage(0);
+        return 0;
+    }
+
+    if msg == WM_WTSSESSION_CHANGE {
+        if let Some(hctx) = HOOK_CTX.get() {
+            match wparam {
+                WTS_SESSION_LOCK => {
+                    hctx.is_locked.store(true, Ordering::Relaxed);
+                    hctx.update_inactive_state();
+                }
+                WTS_SESSION_UNLOCK => {
+                    hctx.is_locked.store(false, Ordering::Relaxed);
+                    hctx.is_sleeping.store(false, Ordering::Relaxed);
+                    hctx.update_inactive_state();
+                }
+                _ => {}
+            }
+        }
+        return 0;
+    }
+
+    if msg == WM_POWERBROADCAST {
+        if let Some(hctx) = HOOK_CTX.get() {
+            match wparam {
+                PBT_APMSUSPEND => {
+                    hctx.is_sleeping.store(true, Ordering::Relaxed);
+                    hctx.update_inactive_state();
+                }
+                PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => {
+                    hctx.is_sleeping.store(false, Ordering::Relaxed);
+                    hctx.is_display_off.store(false, Ordering::Relaxed);
+                    hctx.update_inactive_state();
+                }
+                PBT_POWERSETTINGCHANGE if lparam != 0 => {
+                    let pbs = &*(lparam as *const PowerBroadcastSetting);
+                    if pbs.power_setting == GUID_CONSOLE_DISPLAY_STATE && pbs.data_length >= 4 {
+                        let state = *(pbs.data.as_ptr() as *const u32);
+                        // 0 = Display Off, 1 = Display On, 2 = Dimmed
+                        hctx.is_display_off.store(state == 0, Ordering::Relaxed);
+                        hctx.update_inactive_state();
+                    }
+                }
+                _ => {}
+            }
+        }
+        return 1;
+    }
+
+    if msg == WM_QUERYENDSESSION {
+        // Allow Windows shutdown cleanly; actual power-off runs in WM_ENDSESSION when confirmed
+        return 1;
+    }
+
+    if msg == WM_ENDSESSION && wparam != 0 {
+        if let Some(hctx) = HOOK_CTX.get() {
+            let _ = hctx.cmd_tx.send(LedCmd::SystemSuspend {
+                reason_shutdown: true,
+            });
+            // Brief wait so the BLE worker flushes the OFF packet before Windows terminates us
+            std::thread::sleep(std::time::Duration::from_millis(260));
+        }
         return 0;
     }
 

@@ -160,7 +160,7 @@ impl BleConnection {
     pub fn write(&mut self, payload: &[u8], stream: bool) -> Result<bool, String> {
         if stream {
             if let Some(prev) = self.last_stream_write {
-                if prev.elapsed() < Duration::from_millis(40) {
+                if prev.elapsed() < Duration::from_millis(34) {
                     return Ok(false);
                 }
             }

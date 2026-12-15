@@ -17,8 +17,8 @@ use crate::engine::{spawn_engine, LedCmd, LedShared, UiEvent};
 use crate::hooks::{reload_hotkeys, shutdown_hooks, spawn_hooks};
 use crate::i18n::Lang;
 use crate::model::{
-    AmbilightAlgo, AmbilightZone, BleSnapshot, ColorPreset, LedMode, LedSettings, MonitorInfoItem,
-    MusicStyle, SavedDevice, SwEffect,
+    AmbilightAlgo, AmbilightConfig, AmbilightZone, BleSnapshot, ColorPreset, LedMode, LedSettings,
+    MonitorInfoItem, MusicStyle, SavedDevice, SwEffect,
 };
 use crate::protocol::{hsv_to_rgb, rgb_to_hsv, ChannelOrder, HARDWARE_EFFECTS};
 use crate::tray::{AppTray, TrayAction};
@@ -103,6 +103,8 @@ impl MonoledApp {
             apply_dwm_style(hwnd);
         }
 
+        // Re-enumerate monitors now that eframe/winit has enabled Per-Monitor DPI awareness
+        shared.refresh_monitors();
         let cmd_tx = spawn_engine(shared.clone(), cc.egui_ctx.clone());
         spawn_hooks(shared.clone(), cmd_tx.clone(), cc.egui_ctx.clone());
 
@@ -1283,8 +1285,8 @@ impl MonoledApp {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(lang.pick(
-                                        "Нативный GDI-захват (<0.5 мс/кадр, 0 просадок FPS) с зонами и LED-гаммой",
-                                        "Native GDI capture (<0.5 ms/frame, zero FPS drop) with zones & LED gamma",
+                                        "Oklab-кластеризация фона (<0.5 мс/кадр) · отсечение HUD/полос · калибровка LED",
+                                        "Oklab background clustering (<0.5 ms/frame) · HUD/bar rejection · LED white balance",
                                     ))
                                     .font(FontId::new(11.5, FontFamily::Proportional))
                                     .color(TEXT_SECONDARY),
@@ -1328,7 +1330,7 @@ impl MonoledApp {
 
                 ui.add_space(6.0);
 
-                // Algorithm + Monitor + Black Bars row
+                // Algorithm + Monitor row
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(lang.pick("Режим:", "Algo:"))
@@ -1336,7 +1338,7 @@ impl MonoledApp {
                             .color(TEXT_MUTED),
                     );
                     for a in AmbilightAlgo::ALL {
-                        if pill_option(ui, a.label(lang), ambi.algo == a) {
+                        if pill_option_hint(ui, a.label(lang), ambi.algo == a, a.tooltip(lang)) {
                             ambi.algo = a;
                             ambi_changed = true;
                         }
@@ -1365,16 +1367,56 @@ impl MonoledApp {
                             }
                         }
                     }
+                });
 
-                    ui.add_space(8.0);
-                    if pill_option(
+                ui.add_space(6.0);
+
+                // Smart Filters + Defaults Reset row
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick("Фильтры:", "Filters:"))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                    if pill_option_hint(
                         ui,
-                        lang.pick("Игнор чёрных полос", "Skip black bars"),
+                        lang.pick("Чёрные полосы", "Skip black bars"),
                         ambi.ignore_black_bars,
+                        lang.pick(
+                            "Обрезает киношные чёрные полосы 21:9 и 4:3, не ломая тёмные сцены внутри кадра",
+                            "Crops 21:9 letterbox and 4:3 pillarbox bars while preserving dark scenes",
+                        ),
                     ) {
                         ambi.ignore_black_bars = !ambi.ignore_black_bars;
                         ambi_changed = true;
                     }
+                    if pill_option_hint(
+                        ui,
+                        lang.pick("Без панели задач", "Skip taskbar"),
+                        ambi.ignore_taskbar,
+                        lang.pick(
+                            "Исключает панель задач Windows вне полноэкранного режима, чтобы иконки не красили свет",
+                            "Excludes Windows taskbar outside fullscreen so pinned icons don't tint the room",
+                        ),
+                    ) {
+                        ambi.ignore_taskbar = !ambi.ignore_taskbar;
+                        ambi_changed = true;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ghost_btn(ui, lang.pick("По умолчанию", "Defaults"), true) {
+                            let keep_mon = ambi.monitor_index;
+                            let (wr, wg, wb, wall) =
+                                (ambi.wb_r, ambi.wb_g, ambi.wb_b, ambi.wb_apply_all);
+                            ambi = AmbilightConfig::default();
+                            ambi.monitor_index = keep_mon;
+                            ambi.wb_r = wr;
+                            ambi.wb_g = wg;
+                            ambi.wb_b = wb;
+                            ambi.wb_apply_all = wall;
+                            ambi_changed = true;
+                        }
+                    });
                 });
 
                 ui.add_space(10.0);
@@ -1447,24 +1489,157 @@ impl MonoledApp {
                             ui.add_space(6.0);
 
                             // LED Gamma
-                            let mut gm_f = (ambi.gamma - 0.6) / 1.6;
+                            let mut gm_f = (ambi.gamma - 0.6) / 1.8;
                             if labeled_mono_slider(
                                 ui,
                                 lang.pick("Гамма LED (точность цвета)", "LED Gamma Correction"),
                                 &format!("{:.2}", ambi.gamma),
                                 &mut gm_f,
                             ) {
-                                ambi.gamma = (0.6 + gm_f * 1.6).clamp(0.6, 2.2);
+                                ambi.gamma = (0.6 + gm_f * 1.8).clamp(0.6, 2.4);
                                 ambi_changed = true;
                             }
                         },
                     );
                 });
 
+                // Subtle divider + LED White Balance / Color Calibration section
+                ui.add_space(10.0);
+                let (sep_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep_rect, Rounding::ZERO, BORDER_SUBTLE);
+                ui.add_space(8.0);
+
+                let mut wb_changed = false;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "КАЛИБРОВКА ЛЕНТЫ (БАЛАНС БЕЛОГО)",
+                            "LED WHITE BALANCE CALIBRATION",
+                        ))
+                        .font(FontId::new(10.0, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let is_warm = (ambi.wb_r - 1.0).abs() < 0.02
+                            && (ambi.wb_g - 0.72).abs() < 0.02
+                            && (ambi.wb_b - 0.52).abs() < 0.02;
+                        let is_5050 = (ambi.wb_r - 1.0).abs() < 0.02
+                            && (ambi.wb_g - 0.78).abs() < 0.02
+                            && (ambi.wb_b - 0.65).abs() < 0.02;
+                        let is_flat = (ambi.wb_r - 1.0).abs() < 0.02
+                            && (ambi.wb_g - 1.0).abs() < 0.02
+                            && (ambi.wb_b - 1.0).abs() < 0.02;
+
+                        if pill_option_hint(
+                            ui,
+                            lang.pick("Все режимы", "All modes"),
+                            ambi.wb_apply_all,
+                            lang.pick(
+                                "Применять баланс белого также к вкладкам Свет, Эффекты и Цветомузыка",
+                                "Also apply white balance to Light, Kelvin, Presets, Effects, and Music Sync",
+                            ),
+                        ) {
+                            ambi.wb_apply_all = !ambi.wb_apply_all;
+                            ambi_changed = true;
+                            wb_changed = true;
+                        }
+                        if pill_option_hint(
+                            ui,
+                            lang.pick("Тёплый", "Warm"),
+                            is_warm,
+                            lang.pick(
+                                "Мягкий тёплый баланс (R 100% · G 72% · B 52%)",
+                                "Cozy warm cinema white balance (R 100% · G 72% · B 52%)",
+                            ),
+                        ) {
+                            ambi.wb_r = 1.0;
+                            ambi.wb_g = 0.72;
+                            ambi.wb_b = 0.52;
+                            ambi_changed = true;
+                            wb_changed = true;
+                        }
+                        if pill_option_hint(
+                            ui,
+                            "5050 LED",
+                            is_5050,
+                            lang.pick(
+                                "Компенсация зелёного/синего перекоса типичных 5050 RGB лент (R 100% · G 78% · B 65%)",
+                                "Compensates typical 5050 RGB strip green/blue bias (R 100% · G 78% · B 65%)",
+                            ),
+                        ) {
+                            ambi.wb_r = 1.0;
+                            ambi.wb_g = 0.78;
+                            ambi.wb_b = 0.65;
+                            ambi_changed = true;
+                            wb_changed = true;
+                        }
+                        if pill_option(ui, "1:1", is_flat) {
+                            ambi.wb_r = 1.0;
+                            ambi.wb_g = 1.0;
+                            ambi.wb_b = 1.0;
+                            ambi_changed = true;
+                            wb_changed = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                let wb_gap = 18.0_f32;
+                let wb_col_w = ((ui.available_width() - wb_gap * 2.0 - 4.0 * ui.spacing().item_spacing.x) / 3.0).max(110.0);
+                let channels: [(&str, &mut f32, Color32); 3] = [
+                    ("R", &mut ambi.wb_r, Color32::from_rgb(215, 95, 95)),
+                    ("G", &mut ambi.wb_g, Color32::from_rgb(95, 195, 120)),
+                    ("B", &mut ambi.wb_b, Color32::from_rgb(95, 145, 225)),
+                ];
+                ui.horizontal_top(|ui| {
+                    for (idx, (lbl, val, tint)) in channels.into_iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(wb_gap);
+                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(wb_col_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(lbl)
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}%", (*val * 100.0).round() as u32))
+                                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    });
+                                });
+                                let mut f = ((*val - 0.30) / 0.70).clamp(0.0, 1.0);
+                                let w = ui.available_width();
+                                let (ch, _) = monochrome_slider(
+                                    ui,
+                                    &mut f,
+                                    w,
+                                    Some((Color32::from_rgb(45, 45, 52), tint)),
+                                );
+                                if ch {
+                                    *val = (0.30 + f * 0.70).clamp(0.30, 1.0);
+                                    ambi_changed = true;
+                                    wb_changed = true;
+                                }
+                            },
+                        );
+                    }
+                });
+
                 if ambi_changed {
                     if let Ok(mut s) = self.shared.settings.lock() {
                         s.ambilight = ambi;
                         s.save();
+                    }
+                    if wb_changed {
+                        let _ = self.cmd_tx.send(LedCmd::RefreshColor);
                     }
                 }
             });
@@ -1802,6 +1977,17 @@ impl MonoledApp {
                                             .font(FontId::new(11.0, FontFamily::Monospace))
                                             .color(TEXT_MUTED),
                                         );
+                                        if !dev.connected
+                                            && !dev.connecting
+                                            && !dev.last_error.is_empty()
+                                        {
+                                            let err_txt = localize_ble_error(&dev.last_error, lang);
+                                            ui.label(
+                                                RichText::new(err_txt)
+                                                    .font(FontId::new(10.5, FontFamily::Proportional))
+                                                    .color(Color32::from_rgb(215, 130, 115)),
+                                            );
+                                        }
                                     });
 
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2106,6 +2292,7 @@ impl MonoledApp {
                 let mut s_auto = settings.auto_connect;
                 let mut s_blur = settings.auto_hide_on_blur;
                 let mut s_quit_off = settings.turn_off_on_quit;
+                let mut s_lock_off = settings.auto_power_on_lock_sleep;
                 let mut s_hk = settings.hotkeys_enabled;
                 let mut s_upd = settings.check_updates;
                 let mut changed = false;
@@ -2154,6 +2341,23 @@ impl MonoledApp {
 
                 setting_toggle_row(
                     ui,
+                    lang.pick(
+                        "Автовыключение при блокировке и сне",
+                        "Auto-off on lock, sleep & shutdown",
+                    ),
+                    lang.pick(
+                        "Гасит ленту при Win+L, погасании экрана, сне и выключении Windows, и возвращает свет при пробуждении",
+                        "Turns off strip on Win+L, display off, sleep, or Windows shutdown and restores it on wake/unlock",
+                    ),
+                    s_lock_off,
+                    |v| {
+                        s_lock_off = v;
+                        changed = true;
+                    },
+                );
+
+                setting_toggle_row(
+                    ui,
                     lang.pick("Выключать ленту при выходе", "Turn off strip on quit"),
                     lang.pick(
                         "Отправит команду OFF перед закрытием программы",
@@ -2186,6 +2390,7 @@ impl MonoledApp {
                         s.auto_connect = s_auto;
                         s.auto_hide_on_blur = s_blur;
                         s.turn_off_on_quit = s_quit_off;
+                        s.auto_power_on_lock_sleep = s_lock_off;
                         s.hotkeys_enabled = s_hk;
                         s.check_updates = s_upd;
                         s.save();
@@ -2783,6 +2988,19 @@ fn pill_option(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
     ui.add(btn).clicked()
 }
 
+fn pill_option_hint(ui: &mut egui::Ui, text: &str, active: bool, hint: &str) -> bool {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .font(FontId::new(11.0, FontFamily::Proportional))
+            .color(if active { BG_CANVAS } else { TEXT_SECONDARY }),
+    )
+    .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
+    .stroke(Stroke::new(1.0_f32, if active { TEXT_PRIMARY } else { BORDER_SUBTLE }))
+    .rounding(Rounding::same(6.0))
+    .min_size(Vec2::new(0.0, 23.0));
+    ui.add(btn).on_hover_text(hint).clicked()
+}
+
 fn setting_toggle_row(
     ui: &mut egui::Ui,
     title: &str,
@@ -2985,6 +3203,27 @@ fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
     }
     let v = u32::from_str_radix(clean, 16).ok()?;
     Some((((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8))
+}
+
+fn localize_ble_error(err: &str, lang: Lang) -> String {
+    if err.contains("busy with phone") || err.contains("unreachable") {
+        lang.pick(
+            "Нет ответа — проверь питание или закрой Lotus Lantern на телефоне",
+            "Device unreachable — check power or close Lotus Lantern on your phone",
+        )
+        .to_string()
+    } else if err.contains("0xFFF0") || err.contains("0xFFF3") {
+        lang.pick(
+            "Неподдерживаемый BLE-контроллер (нет сервиса 0xFFF0 / 0xFFF3)",
+            "Unsupported BLE controller (missing GATT 0xFFF0 / 0xFFF3)",
+        )
+        .to_string()
+    } else if err.contains("GATT write failed") {
+        lang.pick("Потеряна связь с лентой — переподключение…", "BLE link dropped — reconnecting…")
+            .to_string()
+    } else {
+        err.to_string()
+    }
 }
 
 fn format_timer_short(secs: u64) -> String {

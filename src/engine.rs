@@ -45,8 +45,11 @@ pub enum LedCmd {
     ConnectAll,
     DisconnectAll,
     ReloadDevices,
+    RefreshColor,
     ScanBle,
     IdentifyDevice(String),
+    SystemSuspend { reason_shutdown: bool },
+    SystemResume,
     Shutdown,
 }
 
@@ -59,6 +62,7 @@ pub struct LedShared {
     pub visible: AtomicBool,
     pub pinned: AtomicBool,
     pub stop: AtomicBool,
+    pub system_paused: AtomicBool,
     pub ble_shutdown_done: AtomicBool,
     pub main_hwnd: AtomicIsize,
     pub hook_hwnd: AtomicIsize,
@@ -96,6 +100,7 @@ impl LedShared {
             visible: AtomicBool::new(visible),
             pinned: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            system_paused: AtomicBool::new(false),
             ble_shutdown_done: AtomicBool::new(false),
             main_hwnd: AtomicIsize::new(0),
             hook_hwnd: AtomicIsize::new(0),
@@ -241,12 +246,45 @@ fn write_all(
     any_ok
 }
 
+fn write_addrs(
+    conns: &mut HashMap<String, BleConnection>,
+    errors: &mut HashMap<String, String>,
+    addrs: &[String],
+    stream: bool,
+    make_payload: impl Fn(crate::protocol::ChannelOrder) -> [u8; 9],
+) -> bool {
+    let mut failed = Vec::new();
+    let mut any_ok = false;
+    for addr in addrs {
+        if let Some(conn) = conns.get_mut(addr) {
+            let pkt = make_payload(conn.rgb_order);
+            match conn.write(&pkt, stream) {
+                Ok(sent) => {
+                    if sent {
+                        any_ok = true;
+                    }
+                }
+                Err(e) => {
+                    errors.insert(addr.clone(), e);
+                    failed.push(addr.clone());
+                }
+            }
+        }
+    }
+    for addr in failed {
+        if let Some(c) = conns.remove(&addr) {
+            c.close();
+        }
+    }
+    any_ok
+}
+
 fn connect_missing(
     shared: &Arc<LedShared>,
     conns: &mut HashMap<String, BleConnection>,
     errors: &mut HashMap<String, String>,
     ctx: &egui::Context,
-) -> bool {
+) -> Vec<String> {
     let saved = shared
         .settings
         .lock()
@@ -283,10 +321,10 @@ fn connect_missing(
 
     if missing.is_empty() {
         sync_device_snapshot(shared, conns, &[], errors, ctx);
-        return !conns.is_empty();
+        return Vec::new();
     }
 
-    let mut any_connected = false;
+    let mut newly_connected = Vec::new();
     for dev in missing {
         if shared.stop.load(Ordering::Relaxed) {
             break;
@@ -296,8 +334,8 @@ fn connect_missing(
         match BleConnection::connect(&addr, dev.rgb_order) {
             Ok(conn) => {
                 errors.remove(&addr);
-                conns.insert(addr, conn);
-                any_connected = true;
+                conns.insert(addr.clone(), conn);
+                newly_connected.push(addr);
             }
             Err(e) => {
                 errors.insert(addr, e);
@@ -306,7 +344,50 @@ fn connect_missing(
         sync_device_snapshot(shared, conns, &[], errors, ctx);
     }
 
-    any_connected
+    if !newly_connected.is_empty() && !shared.system_paused.load(Ordering::Relaxed) {
+        apply_state_to_addrs(shared, conns, errors, &newly_connected);
+        sync_device_snapshot(shared, conns, &[], errors, ctx);
+    }
+
+    newly_connected
+}
+
+fn apply_state_to_addrs(
+    shared: &Arc<LedShared>,
+    conns: &mut HashMap<String, BleConnection>,
+    errors: &mut HashMap<String, String>,
+    addrs: &[String],
+) {
+    if addrs.is_empty() {
+        return;
+    }
+    let (st, ambi) = match shared.settings.lock() {
+        Ok(s) => (s.state.clone(), s.ambilight.clone()),
+        Err(_) => return,
+    };
+    if !st.power {
+        write_addrs(conns, errors, addrs, false, |_| cmd_power(false));
+        return;
+    }
+    write_addrs(conns, errors, addrs, false, |_| cmd_power(true));
+    std::thread::sleep(Duration::from_millis(75));
+    write_addrs(conns, errors, addrs, false, |_| cmd_brightness(st.brightness));
+    std::thread::sleep(Duration::from_millis(65));
+    match st.mode {
+        LedMode::HwEffect => {
+            write_addrs(conns, errors, addrs, false, |_| cmd_effect(st.hw_effect));
+            std::thread::sleep(Duration::from_millis(60));
+            write_addrs(conns, errors, addrs, false, |_| cmd_effect_speed(st.hw_speed));
+        }
+        LedMode::Color => {
+            let (cr, cg, cb) = ambi.calibrate_rgb(st.r, st.g, st.b);
+            write_addrs(conns, errors, addrs, false, |ord| cmd_color(cr, cg, cb, ord));
+        }
+        LedMode::Ambilight | LedMode::Music | LedMode::SwEffect => {
+            // Trigger immediate fresh live frame to the newly reconnected strip
+            shared.reset_fx_counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 fn apply_current_state(
@@ -314,29 +395,8 @@ fn apply_current_state(
     conns: &mut HashMap<String, BleConnection>,
     errors: &mut HashMap<String, String>,
 ) {
-    let st = match shared.settings.lock() {
-        Ok(s) => s.state.clone(),
-        Err(_) => return,
-    };
-    if !st.power {
-        write_all(conns, errors, false, |_| cmd_power(false));
-        return;
-    }
-    write_all(conns, errors, false, |_| cmd_power(true));
-    std::thread::sleep(Duration::from_millis(75));
-    write_all(conns, errors, false, |_| cmd_brightness(st.brightness));
-    std::thread::sleep(Duration::from_millis(65));
-    match st.mode {
-        LedMode::HwEffect => {
-            write_all(conns, errors, false, |_| cmd_effect(st.hw_effect));
-            std::thread::sleep(Duration::from_millis(60));
-            write_all(conns, errors, false, |_| cmd_effect_speed(st.hw_speed));
-        }
-        LedMode::Color => {
-            write_all(conns, errors, false, |ord| cmd_color(st.r, st.g, st.b, ord));
-        }
-        _ => {}
-    }
+    let addrs: Vec<String> = conns.keys().cloned().collect();
+    apply_state_to_addrs(shared, conns, errors, &addrs);
 }
 
 fn run_ble_worker(
@@ -362,7 +422,7 @@ fn run_ble_worker(
         .map(|s| s.auto_connect && !s.devices.is_empty())
         .unwrap_or(false);
     if auto_conn {
-        connect_missing(&shared, &mut conns, &mut errors, &ctx);
+        let _ = connect_missing(&shared, &mut conns, &mut errors, &ctx);
         last_reconnect_attempt = Some(Instant::now());
     }
 
@@ -460,17 +520,23 @@ fn run_ble_worker(
                     break;
                 }
                 LedCmd::SetPower(on) => {
+                    shared.system_paused.store(false, Ordering::Release);
                     if let Ok(mut s) = shared.settings.lock() {
                         s.state.power = on;
                     }
                     dirty_save = Some(Instant::now());
-                    if on && conns.is_empty() && !manual_disconnect {
-                        connect_missing(&shared, &mut conns, &mut errors, &ctx);
+                    let newly = if on && conns.is_empty() && !manual_disconnect {
+                        connect_missing(&shared, &mut conns, &mut errors, &ctx)
+                    } else {
+                        Vec::new()
+                    };
+                    if newly.is_empty() {
+                        apply_current_state(&shared, &mut conns, &mut errors);
                     }
-                    apply_current_state(&shared, &mut conns, &mut errors);
                     sync_device_snapshot(&shared, &conns, &[], &errors, &ctx);
                 }
                 LedCmd::TogglePower => {
+                    shared.system_paused.store(false, Ordering::Release);
                     let next = shared
                         .settings
                         .lock()
@@ -480,14 +546,19 @@ fn run_ble_worker(
                         s.state.power = next;
                     }
                     dirty_save = Some(Instant::now());
-                    if next && conns.is_empty() && !manual_disconnect {
-                        connect_missing(&shared, &mut conns, &mut errors, &ctx);
+                    let newly = if next && conns.is_empty() && !manual_disconnect {
+                        connect_missing(&shared, &mut conns, &mut errors, &ctx)
+                    } else {
+                        Vec::new()
+                    };
+                    if newly.is_empty() {
+                        apply_current_state(&shared, &mut conns, &mut errors);
                     }
-                    apply_current_state(&shared, &mut conns, &mut errors);
                     sync_device_snapshot(&shared, &conns, &[], &errors, &ctx);
                 }
                 LedCmd::SetColor { r, g, b, stream } => {
-                    let (was_off, keep_dynamic) = if let Ok(mut s) = shared.settings.lock() {
+                    shared.system_paused.store(false, Ordering::Release);
+                    let (was_off, keep_dynamic, cal_rgb) = if let Ok(mut s) = shared.settings.lock() {
                         let wo = !s.state.power;
                         s.state.power = true;
                         s.state.r = r;
@@ -500,9 +571,10 @@ fn run_ble_worker(
                         if !kd && s.state.mode != LedMode::Color {
                             s.state.mode = LedMode::Color;
                         }
-                        (wo, kd)
+                        let cal = s.ambilight.calibrate_rgb(r, g, b);
+                        (wo, kd, cal)
                     } else {
-                        (false, false)
+                        (false, false, (r, g, b))
                     };
                     if let Ok(mut snap) = shared.snapshot.lock() {
                         snap.live_rgb = (r, g, b);
@@ -513,14 +585,16 @@ fn run_ble_worker(
                         std::thread::sleep(Duration::from_millis(65));
                     }
                     if !keep_dynamic {
-                        write_all(&mut conns, &mut errors, stream, |ord| cmd_color(r, g, b, ord));
+                        write_all(&mut conns, &mut errors, stream, |ord| {
+                            cmd_color(cal_rgb.0, cal_rgb.1, cal_rgb.2, ord)
+                        });
                     }
                     if !stream {
                         sync_device_snapshot(&shared, &conns, &[], &errors, &ctx);
                     }
                 }
                 LedCmd::StreamLiveColor { r, g, b } => {
-                    if !conns.is_empty() {
+                    if !conns.is_empty() && !shared.system_paused.load(Ordering::Relaxed) {
                         write_all(&mut conns, &mut errors, true, |ord| cmd_color(r, g, b, ord));
                     }
                 }
@@ -546,9 +620,10 @@ fn run_ble_worker(
                     shared.request_repaint_if_visible(&ctx);
                 }
                 LedCmd::SetKelvin { kelvin, stream } => {
+                    shared.system_paused.store(false, Ordering::Release);
                     let k = kelvin.clamp(1800, 9500);
                     let (r, g, b) = kelvin_to_rgb(k);
-                    let was_off = if let Ok(mut s) = shared.settings.lock() {
+                    let (was_off, cal_rgb) = if let Ok(mut s) = shared.settings.lock() {
                         let wo = !s.state.power;
                         s.state.power = true;
                         s.state.kelvin = k;
@@ -556,9 +631,10 @@ fn run_ble_worker(
                         s.state.g = g;
                         s.state.b = b;
                         s.state.mode = LedMode::Color;
-                        wo
+                        let cal = s.ambilight.calibrate_rgb(r, g, b);
+                        (wo, cal)
                     } else {
-                        false
+                        (false, (r, g, b))
                     };
                     if let Ok(mut snap) = shared.snapshot.lock() {
                         snap.live_rgb = (r, g, b);
@@ -568,10 +644,13 @@ fn run_ble_worker(
                         write_all(&mut conns, &mut errors, false, |_| cmd_power(true));
                         std::thread::sleep(Duration::from_millis(65));
                     }
-                    write_all(&mut conns, &mut errors, stream, |ord| cmd_color(r, g, b, ord));
+                    write_all(&mut conns, &mut errors, stream, |ord| {
+                        cmd_color(cal_rgb.0, cal_rgb.1, cal_rgb.2, ord)
+                    });
                     shared.request_repaint_if_visible(&ctx);
                 }
                 LedCmd::ApplyPreset { r, g, b, brightness } => {
+                    shared.system_paused.store(false, Ordering::Release);
                     let br = brightness.clamp(1, 100);
                     if let Ok(mut s) = shared.settings.lock() {
                         s.state.power = true;
@@ -589,6 +668,7 @@ fn run_ble_worker(
                     sync_device_snapshot(&shared, &conns, &[], &errors, &ctx);
                 }
                 LedCmd::ToggleMode(mode) => {
+                    shared.system_paused.store(false, Ordering::Release);
                     if let Ok(mut s) = shared.settings.lock() {
                         if s.state.power && s.state.mode == mode {
                             s.state.mode = LedMode::Color;
@@ -603,6 +683,7 @@ fn run_ble_worker(
                     shared.request_repaint_if_visible(&ctx);
                 }
                 LedCmd::SetHwEffect(code) => {
+                    shared.system_paused.store(false, Ordering::Release);
                     let speed = if let Ok(mut s) = shared.settings.lock() {
                         s.state.power = true;
                         s.state.mode = LedMode::HwEffect;
@@ -634,6 +715,7 @@ fn run_ble_worker(
                     shared.request_repaint_if_visible(&ctx);
                 }
                 LedCmd::SetSwEffect(ef) => {
+                    shared.system_paused.store(false, Ordering::Release);
                     if let Ok(mut s) = shared.settings.lock() {
                         s.state.power = true;
                         s.state.mode = LedMode::SwEffect;
@@ -666,7 +748,8 @@ fn run_ble_worker(
                 }
                 LedCmd::ConnectAll => {
                     manual_disconnect = false;
-                    let ok = connect_missing(&shared, &mut conns, &mut errors, &ctx);
+                    let newly = connect_missing(&shared, &mut conns, &mut errors, &ctx);
+                    let ok = !newly.is_empty() || !conns.is_empty();
                     let lang = shared.settings.lock().map(|s| s.lang).unwrap_or_default();
                     shared.push_event(UiEvent::Toast(
                         if ok {
@@ -687,7 +770,7 @@ fn run_ble_worker(
                 }
                 LedCmd::ReloadDevices => {
                     if !manual_disconnect {
-                        connect_missing(&shared, &mut conns, &mut errors, &ctx);
+                        let _ = connect_missing(&shared, &mut conns, &mut errors, &ctx);
                     } else {
                         // Drop removed devices even if disconnected
                         let enabled_addrs: Vec<String> = shared
@@ -714,12 +797,86 @@ fn run_ble_worker(
                         sync_device_snapshot(&shared, &conns, &[], &errors, &ctx);
                     }
                     // If channel order changed while in static color, refresh immediately
-                    let st = shared.settings.lock().map(|s| s.state.clone()).ok();
-                    if let Some(st) = st {
+                    let info = shared
+                        .settings
+                        .lock()
+                        .map(|s| (s.state.clone(), s.ambilight.clone()))
+                        .ok();
+                    if let Some((st, ambi)) = info {
                         if st.power && st.mode == LedMode::Color && !conns.is_empty() {
+                            let (cr, cg, cb) = ambi.calibrate_rgb(st.r, st.g, st.b);
                             write_all(&mut conns, &mut errors, false, |ord| {
-                                cmd_color(st.r, st.g, st.b, ord)
+                                cmd_color(cr, cg, cb, ord)
                             });
+                        }
+                    }
+                }
+                LedCmd::RefreshColor => {
+                    let info = shared
+                        .settings
+                        .lock()
+                        .map(|s| (s.state.clone(), s.ambilight.clone()))
+                        .ok();
+                    if let Some((st, ambi)) = info {
+                        if st.power && !shared.system_paused.load(Ordering::Relaxed) && !conns.is_empty() {
+                            if st.mode == LedMode::Color {
+                                let (cr, cg, cb) = ambi.calibrate_rgb(st.r, st.g, st.b);
+                                write_all(&mut conns, &mut errors, true, |ord| {
+                                    cmd_color(cr, cg, cb, ord)
+                                });
+                            } else {
+                                shared.reset_fx_counter.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                LedCmd::SystemSuspend { reason_shutdown } => {
+                    let should_off = shared
+                        .settings
+                        .lock()
+                        .map(|s| {
+                            s.auto_power_on_lock_sleep || (reason_shutdown && s.turn_off_on_quit)
+                        })
+                        .unwrap_or(false);
+                    if should_off {
+                        shared.system_paused.store(true, Ordering::Release);
+                        if !conns.is_empty() {
+                            write_all(&mut conns, &mut errors, false, |_| cmd_power(false));
+                        }
+                        if reason_shutdown {
+                            shared.save_now();
+                        }
+                    }
+                }
+                LedCmd::SystemResume => {
+                    if shared.system_paused.swap(false, Ordering::AcqRel) {
+                        let should_restore = shared
+                            .settings
+                            .lock()
+                            .map(|s| s.state.power)
+                            .unwrap_or(false);
+                        if should_restore {
+                            // Drop any connections Windows tore down during sleep before restoring
+                            let dropped: Vec<String> = conns
+                                .iter()
+                                .filter(|(_, c)| !c.is_connected())
+                                .map(|(a, _)| a.clone())
+                                .collect();
+                            for a in dropped {
+                                if let Some(c) = conns.remove(&a) {
+                                    c.close();
+                                }
+                            }
+                            if !conns.is_empty() {
+                                apply_current_state(&shared, &mut conns, &mut errors);
+                            }
+                            if !manual_disconnect {
+                                reconnect_backoff = Duration::from_secs(2);
+                                last_reconnect_attempt = None;
+                                let _ = connect_missing(&shared, &mut conns, &mut errors, &ctx);
+                            }
+                            shared.reset_fx_counter.fetch_add(1, Ordering::Relaxed);
+                            sync_device_snapshot(&shared, &conns, &[], &errors, &ctx);
                         }
                     }
                 }
@@ -841,10 +998,12 @@ fn run_ble_worker(
         if should_auto
             && !manual_disconnect
             && !is_scanning
+            && !shared.system_paused.load(Ordering::Relaxed)
             && conns.len() < expected_enabled
             && due_reconnect
         {
-            let got_any = connect_missing(&shared, &mut conns, &mut errors, &ctx);
+            let newly = connect_missing(&shared, &mut conns, &mut errors, &ctx);
+            let got_any = !newly.is_empty();
             last_reconnect_attempt = Some(Instant::now());
             reconnect_backoff = if got_any {
                 Duration::from_secs(3)
@@ -893,6 +1052,7 @@ fn run_effects_worker(shared: Arc<LedShared>, tx: Sender<LedCmd>, ctx: egui::Con
     let mut rng_state: u32 = 0x1337_BEEF;
     let mut last_sleep_tick = Instant::now();
     let mut last_ui_push = Instant::now();
+    let mut last_monitor_refresh: Option<Instant> = None;
 
     while !shared.stop.load(Ordering::Relaxed) {
         // Sleep timer tick
@@ -950,9 +1110,15 @@ fn run_effects_worker(shared: Arc<LedShared>, tx: Sender<LedCmd>, ctx: egui::Con
             prev_mode = Some(mode);
             prev_reset_gen = reset_gen;
             last_sent = None;
+            if let Some(ref mut smp) = sampler {
+                smp.reset_temporal();
+            }
         }
 
-        if !power || !matches!(mode, LedMode::Ambilight | LedMode::Music | LedMode::SwEffect) {
+        if !power
+            || shared.system_paused.load(Ordering::Relaxed)
+            || !matches!(mode, LedMode::Ambilight | LedMode::Music | LedMode::SwEffect)
+        {
             last_sent = None;
             if sampler.is_some() {
                 sampler = None;
@@ -981,28 +1147,31 @@ fn run_effects_worker(shared: Arc<LedShared>, tx: Sender<LedCmd>, ctx: egui::Con
 
         match mode {
             LedMode::Ambilight => {
+                let tick_start = Instant::now();
                 if sampler.is_none() {
                     sampler = ScreenSampler::new();
                 }
+                if last_monitor_refresh
+                    .map(|t| t.elapsed() >= Duration::from_secs(3))
+                    .unwrap_or(true)
+                {
+                    shared.refresh_monitors();
+                    last_monitor_refresh = Some(Instant::now());
+                }
                 let monitors = shared.monitors.lock().map(|m| m.clone()).unwrap_or_default();
                 if let Some(ref mut smp) = sampler {
-                    if let Some((tr, tg, tb)) = smp.sample(&monitors, &ambi_cfg) {
-                        let alpha = (1.0 - ambi_cfg.smoothing).clamp(0.08, 0.95);
-                        sr += (tr as f32 - sr) * alpha;
-                        sg += (tg as f32 - sg) * alpha;
-                        sb += (tb as f32 - sb) * alpha;
-
-                        let ir = sr.round().clamp(0.0, 255.0) as u8;
-                        let ig = sg.round().clamp(0.0, 255.0) as u8;
-                        let ib = sb.round().clamp(0.0, 255.0) as u8;
+                    if let Some(sample) = smp.sample(&monitors, &ambi_cfg) {
+                        let (ir, ig, ib) = sample.led_rgb;
+                        let (pr, pg, pb) = sample.preview_rgb;
 
                         let should_send = match last_sent {
                             None => true,
                             Some((lr, lg, lb)) => {
-                                (ir as i16 - lr as i16).abs()
+                                let diff = (ir as i16 - lr as i16).abs()
                                     + (ig as i16 - lg as i16).abs()
-                                    + (ib as i16 - lb as i16).abs()
-                                    >= 4
+                                    + (ib as i16 - lb as i16).abs();
+                                diff >= 3
+                                    || ((ir, ig, ib) == (0, 0, 0) && (lr, lg, lb) != (0, 0, 0))
                             }
                         };
                         if should_send {
@@ -1012,14 +1181,17 @@ fn run_effects_worker(shared: Arc<LedShared>, tx: Sender<LedCmd>, ctx: egui::Con
                         if last_ui_push.elapsed() >= Duration::from_millis(55) {
                             last_ui_push = Instant::now();
                             if let Ok(mut snap) = shared.snapshot.lock() {
-                                snap.live_rgb = (ir, ig, ib);
+                                snap.live_rgb = (pr, pg, pb);
                             }
                             shared.request_repaint_if_visible(&ctx);
                         }
                     }
                 }
                 let fps = ambi_cfg.fps.clamp(4, 24) as u64;
-                std::thread::sleep(Duration::from_millis((1000 / fps).max(38)));
+                let target_dur = Duration::from_millis((1000 / fps).max(38));
+                if let Some(rem) = target_dur.checked_sub(tick_start.elapsed()) {
+                    std::thread::sleep(rem);
+                }
             }
             LedMode::Music => {
                 if audio_cap.is_none() {
@@ -1077,18 +1249,19 @@ fn run_effects_worker(shared: Arc<LedShared>, tx: Sender<LedCmd>, ctx: egui::Con
                     let ig = sg.round().clamp(0.0, 255.0) as u8;
                     let ib = sb.round().clamp(0.0, 255.0) as u8;
 
+                    let (cr, cg, cb) = ambi_cfg.calibrate_rgb(ir, ig, ib);
                     let should_send = match last_sent {
                         None => true,
                         Some((lr, lg, lb)) => {
-                            (ir as i16 - lr as i16).abs()
-                                + (ig as i16 - lg as i16).abs()
-                                + (ib as i16 - lb as i16).abs()
-                                >= 4
+                            let diff = (cr as i16 - lr as i16).abs()
+                                + (cg as i16 - lg as i16).abs()
+                                + (cb as i16 - lb as i16).abs();
+                            diff >= 4 || ((cr, cg, cb) == (0, 0, 0) && (lr, lg, lb) != (0, 0, 0))
                         }
                     };
                     if should_send {
-                        let _ = tx.send(LedCmd::StreamLiveColor { r: ir, g: ig, b: ib });
-                        last_sent = Some((ir, ig, ib));
+                        let _ = tx.send(LedCmd::StreamLiveColor { r: cr, g: cg, b: cb });
+                        last_sent = Some((cr, cg, cb));
                     }
 
                     if last_ui_push.elapsed() >= Duration::from_millis(42) {
@@ -1161,18 +1334,19 @@ fn run_effects_worker(shared: Arc<LedShared>, tx: Sender<LedCmd>, ctx: egui::Con
                     }
                 };
 
+                let (cr, cg, cb) = ambi_cfg.calibrate_rgb(ir, ig, ib);
                 let should_send = match last_sent {
                     None => true,
                     Some((lr, lg, lb)) => {
-                        (ir as i16 - lr as i16).abs()
-                            + (ig as i16 - lg as i16).abs()
-                            + (ib as i16 - lb as i16).abs()
+                        (cr as i16 - lr as i16).abs()
+                            + (cg as i16 - lg as i16).abs()
+                            + (cb as i16 - lb as i16).abs()
                             >= 3
                     }
                 };
                 if should_send {
-                    let _ = tx.send(LedCmd::StreamLiveColor { r: ir, g: ig, b: ib });
-                    last_sent = Some((ir, ig, ib));
+                    let _ = tx.send(LedCmd::StreamLiveColor { r: cr, g: cg, b: cb });
+                    last_sent = Some((cr, cg, cb));
                 }
                 if last_ui_push.elapsed() >= Duration::from_millis(65) {
                     last_ui_push = Instant::now();

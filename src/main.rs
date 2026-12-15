@@ -21,7 +21,19 @@ use model::LedSettings;
 use ui::MonoledApp;
 use win_api::SingleInstanceGuard;
 
+fn enable_per_monitor_dpi() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    }
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(-4isize);
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    enable_per_monitor_dpi();
     let args: Vec<String> = std::env::args().collect();
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let force_en = args.iter().any(|a| a == "--lang-en");

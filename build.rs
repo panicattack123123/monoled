@@ -11,6 +11,8 @@ fn main() {
 
     let status = Command::new("windres")
         .args([
+            "-I",
+            "assets",
             "assets/monoled.rc",
             "-O",
             "coff",

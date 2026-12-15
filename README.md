@@ -1,6 +1,6 @@
 # monoled
 
-Minimalist monochrome Windows controller for Bluetooth LE RGB strips (`ELK-BLEDOM` / `ELK-BLEDDM` / Lotus Lantern) — native GDI Ambilight screen sync, WASAPI loopback FFT music sync, smooth animations, multi-strip control, and global hotkeys.
+Minimalist monochrome Windows controller for Bluetooth LE RGB strips (`ELK-BLEDOM` / `ELK-BLEDDM` / Lotus Lantern) — perceptual Oklab background Ambilight, WASAPI loopback FFT music sync, LED white-balance calibration, lock/sleep power automation, smooth animations, multi-strip control, and global hotkeys.
 
 ![monoled screenshot](assets/screenshot.png)
 
@@ -8,12 +8,13 @@ Minimalist monochrome Windows controller for Bluetooth LE RGB strips (`ELK-BLEDO
 
 ## Features
 
-- **Native WinRT Bluetooth LE**: Persistent low-latency GATT connection with automatic reconnect, coalesced ~24 Hz color streaming, multi-strip sync, and per-strip RGB channel order remapping (`RGB`, `RBG`, `GRB`, `GBR`, `BRG`, `BGR`).
+- **Native WinRT Bluetooth LE**: Persistent low-latency GATT connection with automatic reconnect & full state restoration (power, brightness, color/mode), live connection error diagnostics, coalesced ~24 Hz color streaming, multi-strip sync, and per-strip RGB channel order remapping (`RGB`, `RBG`, `GRB`, `GBR`, `BRG`, `BGR`).
 - **Safe Read-Only BLE Discovery**: Scans nearby Bluetooth LE devices with signal strength (`dBm`) and `LOTUS / ELK` detection without sending any commands until you explicitly click **Blink** or **Add** — never interferes with other LED strips in the same apartment.
-- **Ambilight (Screen Sync)**: Ultra-fast native Win32 GDI `StretchBlt` sampling (`<0.5 ms/frame`, zero FPS drop) with 7 capture zones (`Full`, `Edges`, `Top`, `Bottom`, `Left`, `Right`, `Center`), 3 color algorithms (`Vivid`, `Dominant`, `Balanced`), monitor selection, 21:9 black-bar skipping, LED gamma correction, saturation boost, and smooth transitions.
+- **Ambilight (Oklab Background Screen Sync)**: Ultra-fast native Win32 GDI `HALFTONE` area-averaged sampling (`<0.5 ms/frame`, zero FPS drop) with perceptual `K = 6` Oklab background clustering (`Background`, `Dominant`, `Vivid`, `Balanced`), spatial smoothness HUD/icon rejection, winner hysteresis, `dt`-based smoothing with scene-cut acceleration, 7 capture zones, monitor selection, geometric 21:9 letterbox / 4:3 pillarbox bar cropping (preserving dark interior scenes), automatic Windows taskbar skip outside fullscreen, natural dark-scene dimming, and full-precision `f32` LED gamma correction.
+- **LED White Balance Calibration**: Per-channel `R / G / B` gain calibration with one-click presets (`1:1`, `5050 LED`, `Warm`) and an **All modes** toggle to fix greenish/bluish diode tint on 5050 RGB strips across Ambilight, Light, Kelvin, Presets, Effects, and Music Sync.
 - **Music Sync (WASAPI Loopback FFT)**: Captures system audio directly from Windows output (no microphone or virtual cable needed) with a 1024-point Radix-2 FFT splitting bass / mid / treble bands, adaptive auto-gain (AGC), automatic playback-device switch tracking, asymmetric attack/release smoothing, and 3 visual modes (`Bass Pulse`, `RGB Spectrum`, `Neon Beat`).
 - **Color, Temperature & Effects**: High-DPI HSV color wheel, HEX/RGB inputs, warm-to-cool white temperature (`1800K–9000K`), custom saved presets, 6 silky software animations (`Aurora`, `Breathing`, `Silk Rainbow`, `Fireplace`, `Deep Ocean`, `Synthwave`), and all 22 built-in Lotus Lantern hardware modes.
-- **Sleep Timer, Tray & Global Hotkeys**: Sleep countdown auto-off, bilingual English/Russian UI (auto-detected from Windows language with instant live switcher), conflict-free global hotkeys (`Ctrl+Alt+L` power, `Ctrl+Alt+Shift+L` popup, `Ctrl+Alt+Up/Down` brightness, `Ctrl+Alt+E` Ambilight, `Ctrl+Alt+B` music sync), single-instance guard, `--minimized` launch flag, and Windows autostart toggle.
+- **System Power Automation, Sleep Timer & Hotkeys**: Automatically turns off strips on Windows lock (`Win+L`), monitor power-off, sleep, or shutdown and restores them on wake/unlock; sleep countdown auto-off; bilingual English/Russian UI (auto-detected from Windows language with instant live switcher); individually toggleable conflict-free global hotkeys (`Ctrl+Alt+L` power, `Ctrl+Alt+Shift+L` popup, `Ctrl+Alt+Up/Down` brightness, `Ctrl+Alt+E` Ambilight, `Ctrl+Alt+B` music sync); silent GitHub update checker; single-instance guard; `--minimized` launch flag; and Windows autostart toggle.
 
 ## Download
 
@@ -21,7 +22,7 @@ Grab the portable single-file executable for Windows 10/11 from [Releases](https
 
 ## Build from Source
 
-Requires Rust (`x86_64-pc-windows-gnu` recommended so `windres` embeds the Windows icon resource via `build.rs`; if `windres` is absent, the build still succeeds without the embedded `.ico`).
+Requires Rust (`x86_64-pc-windows-gnu` recommended so `windres` embeds the Windows icon and `VERSIONINFO` resource via `build.rs`; if `windres` is absent, the build still succeeds without embedded resources).
 
 ```powershell
 cargo build --release

@@ -1,6 +1,9 @@
-use windows_sys::Win32::Foundation::{LPARAM, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowRect,
 };
 
 use crate::model::MonitorInfoItem;
@@ -58,6 +61,10 @@ pub fn enumerate_monitors() -> Vec<MonitorInfoItem> {
                 top: mi.rcMonitor.top,
                 width: (mi.rcMonitor.right - mi.rcMonitor.left).max(1),
                 height: (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1),
+                work_left: mi.rcWork.left,
+                work_top: mi.rcWork.top,
+                work_width: (mi.rcWork.right - mi.rcWork.left).max(1),
+                work_height: (mi.rcWork.bottom - mi.rcWork.top).max(1),
                 is_primary: (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
             });
         }
@@ -74,4 +81,35 @@ pub fn enumerate_monitors() -> Vec<MonitorInfoItem> {
         );
     }
     list
+}
+
+/// Returns true if a non-desktop foreground window covers the full monitor rectangle
+/// (e.g. fullscreen game, fullscreen YouTube/VLC/Netflix video).
+pub fn is_monitor_fullscreen(mon_left: i32, mon_top: i32, mon_w: i32, mon_h: i32) -> bool {
+    unsafe {
+        let fg: HWND = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(fg, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
+        }
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(fg, &mut wr) == 0 {
+            return false;
+        }
+        let tol = 2;
+        wr.left <= mon_left + tol
+            && wr.top <= mon_top + tol
+            && wr.right >= mon_left + mon_w - tol
+            && wr.bottom >= mon_top + mon_h - tol
+    }
 }

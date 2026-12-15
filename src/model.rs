@@ -111,29 +111,53 @@ impl AmbilightZone {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AmbilightAlgo {
-    Vivid,
+    Background,
     Dominant,
+    Vivid,
     Balanced,
 }
 
 impl Default for AmbilightAlgo {
     fn default() -> Self {
-        Self::Vivid
+        Self::Background
     }
 }
 
 impl AmbilightAlgo {
-    pub const ALL: [AmbilightAlgo; 3] = [
-        AmbilightAlgo::Vivid,
+    pub const ALL: [AmbilightAlgo; 4] = [
+        AmbilightAlgo::Background,
         AmbilightAlgo::Dominant,
+        AmbilightAlgo::Vivid,
         AmbilightAlgo::Balanced,
     ];
 
     pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            AmbilightAlgo::Vivid => lang.pick("Яркий", "Vivid"),
+            AmbilightAlgo::Background => lang.pick("Фон", "Background"),
             AmbilightAlgo::Dominant => lang.pick("Доминирующий", "Dominant"),
+            AmbilightAlgo::Vivid => lang.pick("Яркий", "Vivid"),
             AmbilightAlgo::Balanced => lang.pick("Мягкий", "Balanced"),
+        }
+    }
+
+    pub fn tooltip(self, lang: Lang) -> &'static str {
+        match self {
+            AmbilightAlgo::Background => lang.pick(
+                "Кластеризация Oklab: всегда держит основной цвет фона/атмосферы, игнорируя мелкие иконки и HUD",
+                "Oklab clustering: locks onto the main scene background/atmosphere while ignoring small icons & HUD",
+            ),
+            AmbilightAlgo::Dominant => lang.pick(
+                "Выбирает главный цветовой акцент сцены (сильнее приоритет насыщенным зонам)",
+                "Locks onto the primary colorful light source or accent in the scene",
+            ),
+            AmbilightAlgo::Vivid => lang.pick(
+                "Насыщенное перцептивное смешивание цветов экрана в Oklab",
+                "Chroma-weighted perceptual blend across the screen in Oklab",
+            ),
+            AmbilightAlgo::Balanced => lang.pick(
+                "Спокойное перцептивное усреднение всей сцены без резких акцентов",
+                "Calm whole-frame perceptual average in Oklab",
+            ),
         }
     }
 }
@@ -243,6 +267,8 @@ pub struct AmbilightConfig {
     pub algo: AmbilightAlgo,
     #[serde(default = "default_true")]
     pub ignore_black_bars: bool,
+    #[serde(default = "default_true")]
+    pub ignore_taskbar: bool,
     #[serde(default = "default_fps")]
     pub fps: u8,
     #[serde(default = "default_ambi_smooth")]
@@ -251,25 +277,53 @@ pub struct AmbilightConfig {
     pub saturation_boost: f32,
     #[serde(default = "default_gamma")]
     pub gamma: f32,
-    #[serde(default = "default_min_br")]
+    #[serde(default = "default_ambi_min_br")]
     pub min_brightness: u8,
     #[serde(default = "default_primary_mon")]
     pub monitor_index: i32, // -1 = primary, -2 = all, 0.. = specific monitor
+    #[serde(default = "default_wb_one")]
+    pub wb_r: f32,
+    #[serde(default = "default_wb_one")]
+    pub wb_g: f32,
+    #[serde(default = "default_wb_one")]
+    pub wb_b: f32,
+    #[serde(default = "default_true")]
+    pub wb_apply_all: bool,
 }
 
 impl Default for AmbilightConfig {
     fn default() -> Self {
         Self {
             zone: AmbilightZone::Full,
-            algo: AmbilightAlgo::Vivid,
+            algo: AmbilightAlgo::Background,
             ignore_black_bars: true,
-            fps: 16,
-            smoothing: 0.32,
-            saturation_boost: 1.35,
-            gamma: 1.15,
-            min_brightness: 10,
+            ignore_taskbar: true,
+            fps: 20,
+            smoothing: 0.36,
+            saturation_boost: 1.25,
+            gamma: 1.75,
+            min_brightness: 4,
             monitor_index: -1,
+            wb_r: 1.0,
+            wb_g: 1.0,
+            wb_b: 1.0,
+            wb_apply_all: true,
         }
+    }
+}
+
+impl AmbilightConfig {
+    /// Applies per-channel LED white-balance compensation when `wb_apply_all` is enabled.
+    #[inline]
+    pub fn calibrate_rgb(&self, r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+        if !self.wb_apply_all {
+            return (r, g, b);
+        }
+        (
+            (r as f32 * self.wb_r.clamp(0.25, 1.0)).round().clamp(0.0, 255.0) as u8,
+            (g as f32 * self.wb_g.clamp(0.25, 1.0)).round().clamp(0.0, 255.0) as u8,
+            (b as f32 * self.wb_b.clamp(0.25, 1.0)).round().clamp(0.0, 255.0) as u8,
+        )
     }
 }
 
@@ -352,6 +406,8 @@ pub struct LedSettings {
     #[serde(default)]
     pub turn_off_on_quit: bool,
     #[serde(default = "default_true")]
+    pub auto_power_on_lock_sleep: bool,
+    #[serde(default = "default_true")]
     pub hotkeys_enabled: bool,
     #[serde(default)]
     pub hotkeys: HotkeyFlags,
@@ -373,6 +429,7 @@ impl Default for LedSettings {
             auto_connect: true,
             auto_hide_on_blur: false,
             turn_off_on_quit: false,
+            auto_power_on_lock_sleep: true,
             hotkeys_enabled: true,
             hotkeys: HotkeyFlags::default(),
             check_updates: true,
@@ -432,7 +489,6 @@ pub struct DeviceStatus {
     pub enabled: bool,
     pub connected: bool,
     pub connecting: bool,
-    #[allow(dead_code)]
     pub last_error: String,
 }
 
@@ -451,6 +507,10 @@ pub struct MonitorInfoItem {
     pub top: i32,
     pub width: i32,
     pub height: i32,
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_width: i32,
+    pub work_height: i32,
     pub is_primary: bool,
 }
 
@@ -487,10 +547,12 @@ fn default_kelvin() -> u32 { 3200 }
 fn default_hw_effect() -> u8 { 0x8A }
 fn default_hw_speed() -> u8 { 60 }
 fn default_sw_speed() -> u8 { 50 }
-fn default_fps() -> u8 { 16 }
-fn default_ambi_smooth() -> f32 { 0.32 }
-fn default_sat() -> f32 { 1.35 }
-fn default_gamma() -> f32 { 1.15 }
+fn default_fps() -> u8 { 20 }
+fn default_ambi_smooth() -> f32 { 0.36 }
+fn default_sat() -> f32 { 1.25 }
+fn default_gamma() -> f32 { 1.75 }
+fn default_ambi_min_br() -> u8 { 4 }
+fn default_wb_one() -> f32 { 1.0 }
 fn default_min_br() -> u8 { 10 }
 fn default_primary_mon() -> i32 { -1 }
 fn default_music_fps() -> u8 { 18 }
