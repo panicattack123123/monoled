@@ -114,7 +114,7 @@ impl MonoledApp {
             .map(|s| (s.lang, (s.state.r, s.state.g, s.state.b)))
             .unwrap_or((Lang::En, (255, 20, 147)));
 
-        let tray = if screenshot_path.is_none() {
+        let tray = if screenshot_path.is_none() && !crate::win_api::should_hide_tray() {
             AppTray::new(cc.egui_ctx.clone(), shared.clone(), cmd_tx.clone(), hwnd, init_lang).ok()
         } else {
             None
@@ -298,6 +298,28 @@ impl MonoledApp {
             .unwrap_or(true)
         {
             self.last_tooltip_update = Some(Instant::now());
+            if self.screenshot_path.is_none() {
+                if crate::win_api::should_hide_tray() {
+                    if self.tray.is_some() {
+                        self.tray = None;
+                    }
+                } else if self.tray.is_none() {
+                    let cur_lang = self
+                        .shared
+                        .settings
+                        .lock()
+                        .map(|s| s.lang)
+                        .unwrap_or(Lang::En);
+                    self.tray = AppTray::new(
+                        ctx.clone(),
+                        self.shared.clone(),
+                        self.cmd_tx.clone(),
+                        self.hwnd,
+                        cur_lang,
+                    )
+                    .ok();
+                }
+            }
             if let Some(ref tray) = self.tray {
                 let (lang, power, br, mode) = self
                     .shared
