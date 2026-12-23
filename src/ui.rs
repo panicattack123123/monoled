@@ -492,28 +492,13 @@ impl MonoledApp {
                             set_hwnd_topmost(self.hwnd, next);
                         }
 
-                        // Quiet Option B update badge (zero popups)
-                        let upd = self.updater.snapshot();
-                        if let Some(info) = upd.info {
-                            if info.is_newer && info.latest_tag != settings.skipped_update_tag {
-                                let upd_btn = egui::Button::new(
-                                    RichText::new(format!("↑ {}", info.latest_tag))
-                                        .font(FontId::new(10.5, FontFamily::Monospace))
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .fill(BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                                .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(0.0, 26.0));
-                                let resp = ui.add(upd_btn).on_hover_text(lang.pick(
-                                    "Доступно обновление на GitHub Releases — открыть",
-                                    "New release available on GitHub — click to open",
-                                ));
-                                if resp.clicked() {
-                                    open_url(&info.release_url);
-                                }
-                            }
-                        }
+                        // Interactive in-app updater badge
+                        mono_core::widgets::update_badge_interactive(
+                            ui,
+                            &self.updater,
+                            lang == Lang::Ru,
+                            26.0,
+                        );
 
                         // Remaining header drag handle
                         let avail = ui.available_size();
@@ -2476,10 +2461,10 @@ impl MonoledApp {
                                     if info.is_newer {
                                         if primary_pill_btn(
                                             ui,
-                                            lang.pick("Открыть релиз", "Open release"),
+                                            lang.pick("Обновить", "Update"),
                                             true,
                                         ) {
-                                            open_url(&info.release_url);
+                                            self.updater.open_modal();
                                         }
                                         let skipped =
                                             info.latest_tag == settings.skipped_update_tag;
@@ -2897,6 +2882,21 @@ impl eframe::App for MonoledApp {
                         });
                 }
             });
+
+        let mut restart_for_update = false;
+        mono_core::widgets::update_modal_overlay(
+            ctx,
+            &self.updater,
+            "monoled",
+            settings.lang == Lang::Ru,
+            || {
+                restart_for_update = true;
+            },
+        );
+        if restart_for_update {
+            self.quit_app(ctx);
+            return;
+        }
 
         // Request next frame cleanly without repainting while hidden.
         // Note: while pending_reveal is true, the Win32 window is still SW_HIDE, so

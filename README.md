@@ -1,6 +1,11 @@
 # monoled
 
-Minimalist monochrome Windows controller for Bluetooth LE RGB strips (`ELK-BLEDOM` / `ELK-BLEDDM` / Lotus Lantern) — perceptual Oklab background Ambilight, WASAPI loopback FFT music sync, LED white-balance calibration, lock/sleep power automation, smooth animations, multi-strip control, and global hotkeys.
+Minimalist monochrome Windows 11 controller for Bluetooth LE RGB strips (`ELK-BLEDOM` / `ELK-BLEDDM` / Lotus Lantern) — perceptual Oklab background Ambilight, WASAPI loopback FFT music sync, LED white-balance calibration, power automation, and built-in 1-click SHA-256 auto-updates.
+
+[![Download](https://img.shields.io/badge/Download-Latest_.exe-FAFAFA?style=flat-square&labelColor=09090B)](https://github.com/panicattack123123/monoled/releases/latest)
+[![monohub](https://img.shields.io/badge/Install_via-monohub-18181B?style=flat-square&labelColor=09090B)](https://github.com/panicattack123123/monohub/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows_11-18181B?style=flat-square&labelColor=09090B)](https://panicattack123123.github.io/mono/)
+[![License](https://img.shields.io/badge/License-MIT-18181B?style=flat-square&labelColor=09090B)](LICENSE)
 
 ![monoled screenshot](assets/screenshot.png)
 

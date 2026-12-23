@@ -33,6 +33,7 @@ fn enable_per_monitor_dpi() {
 }
 
 fn main() -> eframe::Result<()> {
+    mono_core::updater::cleanup_old_update_files();
     enable_per_monitor_dpi();
     let args: Vec<String> = std::env::args().collect();
     let start_minimized = args.iter().any(|a| a == "--minimized");
