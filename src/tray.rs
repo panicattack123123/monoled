@@ -8,7 +8,9 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use crate::engine::{LedCmd, LedShared, UiEvent};
 use crate::i18n::Lang;
 use crate::model::LedMode;
-use crate::win_api::{get_foreground_hwnd, hide_hwnd, is_window_visible, wake_hidden_hwnd};
+use crate::win_api::{
+    get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible, wake_hidden_hwnd,
+};
 
 pub enum TrayAction {
     OpenDataFolder,
@@ -36,7 +38,7 @@ impl AppTray {
         lang: Lang,
     ) -> Result<Self, String> {
         let menu = Menu::new();
-        let item_open = MenuItem::new(lang.pick("Открыть monoled", "Open monoled"), true, None);
+        let item_open = MenuItem::new(lang.pick("Открыть mono.led", "Open mono.led"), true, None);
         let item_power = MenuItem::new(lang.pick("Вкл / выкл ленту", "Toggle LED power"), true, None);
         let item_ambi = MenuItem::new(lang.pick("Ambilight (экран)", "Ambilight (screen)"), true, None);
         let item_music = MenuItem::new(lang.pick("Цветомузыка (звук)", "Music sync (audio)"), true, None);
@@ -63,11 +65,15 @@ impl AppTray {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
-        let rgba = include_bytes!("../assets/icon_32.rgba").to_vec();
-        let icon = Icon::from_rgba(rgba, 32, 32).map_err(|e| e.to_string())?;
+        let (rgba, dim) = if get_system_dpi() <= 96 {
+            (include_bytes!("../assets/icon_16.rgba").to_vec(), 16u32)
+        } else {
+            (include_bytes!("../assets/icon_32.rgba").to_vec(), 32u32)
+        };
+        let icon = Icon::from_rgba(rgba, dim, dim).map_err(|e| e.to_string())?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip(lang.pick("monoled — управление LED-лентой", "monoled — BLE LED controller"))
+            .with_tooltip(lang.pick("mono.led — управление LED-лентой", "mono.led — BLE LED controller"))
             .with_icon(icon)
             .build()
             .map_err(|e| e.to_string())?;
@@ -144,7 +150,7 @@ impl AppTray {
     }
 
     pub fn set_lang(&self, lang: Lang) {
-        self.item_open.set_text(lang.pick("Открыть monoled", "Open monoled"));
+        self.item_open.set_text(lang.pick("Открыть mono.led", "Open mono.led"));
         self.item_power.set_text(lang.pick("Вкл / выкл ленту", "Toggle LED power"));
         self.item_ambi.set_text(lang.pick("Ambilight (экран)", "Ambilight (screen)"));
         self.item_music.set_text(lang.pick("Цветомузыка (звук)", "Music sync (audio)"));

@@ -79,6 +79,9 @@ impl AudioCaptureHandle {
 impl Drop for AudioCaptureHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
     }
 }
 
@@ -276,9 +279,12 @@ unsafe fn run_wasapi_loopback(
                 for f in 0..frame_cnt {
                     let mut mono = 0.0_f32;
                     for c in 0..channels {
-                        mono += slice[f * channels + c];
+                        let s = slice[f * channels + c];
+                        if s.is_finite() {
+                            mono += s;
+                        }
                     }
-                    ring[ring_pos] = mono / channels as f32;
+                    ring[ring_pos] = (mono / channels as f32).clamp(-4.0, 4.0);
                     ring_pos = (ring_pos + 1) % FFT_N;
                 }
             } else {
@@ -308,30 +314,43 @@ unsafe fn run_wasapi_loopback(
                     re[i] = s * hann[i];
                     im[i] = 0.0;
                 }
-                let rms = (sq_sum / FFT_N as f32).sqrt();
+                let rms = (sq_sum / FFT_N as f32).max(0.0).sqrt();
+                let rms = if rms.is_finite() { rms } else { 0.0 };
                 fft_radix2(&mut re, &mut im);
 
                 let norm = FFT_N as f32 * 0.25;
                 let mut bass_raw = 0.0_f32;
                 for k in bass_lo..bass_hi {
-                    bass_raw += (re[k] * re[k] + im[k] * im[k]).sqrt() / norm;
+                    let m = (re[k] * re[k] + im[k] * im[k]).max(0.0).sqrt() / norm;
+                    if m.is_finite() {
+                        bass_raw += m;
+                    }
                 }
                 bass_raw /= (bass_hi - bass_lo).max(1) as f32;
 
                 let mut mid_raw = 0.0_f32;
                 for k in bass_hi..mid_hi {
-                    mid_raw += (re[k] * re[k] + im[k] * im[k]).sqrt() / norm;
+                    let m = (re[k] * re[k] + im[k] * im[k]).max(0.0).sqrt() / norm;
+                    if m.is_finite() {
+                        mid_raw += m;
+                    }
                 }
                 mid_raw /= (mid_hi - bass_hi).max(1) as f32;
 
                 let mut treb_raw = 0.0_f32;
                 for k in mid_hi..treb_hi {
-                    treb_raw += (re[k] * re[k] + im[k] * im[k]).sqrt() / norm;
+                    let m = (re[k] * re[k] + im[k] * im[k]).max(0.0).sqrt() / norm;
+                    if m.is_finite() {
+                        treb_raw += m;
+                    }
                 }
                 treb_raw /= (treb_hi - mid_hi).max(1) as f32;
 
                 // Adaptive Auto-Gain envelope (truly bypassed when user disables AGC)
                 let gain = if auto_gain.load(Ordering::Relaxed) {
+                    if !agc_env.is_finite() {
+                        agc_env = 0.08;
+                    }
                     agc_env = (agc_env * 0.992).max(rms).max(0.03);
                     (0.32 / agc_env).clamp(0.75, 4.5)
                 } else {
@@ -343,6 +362,9 @@ unsafe fn run_wasapi_loopback(
                 let mid = (mid_raw * 7.0 * gain).clamp(0.0, 1.0);
                 let treble = (treb_raw * 13.0 * gain).clamp(0.0, 1.0);
 
+                if !bass_avg.is_finite() {
+                    bass_avg = 0.05;
+                }
                 bass_avg = bass_avg * 0.88 + bass * 0.12;
                 let beat = ((bass - bass_avg * 1.18) * 3.8).clamp(0.0, 1.0);
 
@@ -364,10 +386,14 @@ unsafe fn run_wasapi_loopback(
             // When Windows outputs total silence, WASAPI loopback delivers 0 packets; decay cleanly to 0
             if last_audio_ts.elapsed() > Duration::from_millis(120) {
                 if let Ok(mut g) = out.lock() {
-                    g.metrics.level *= 0.82;
-                    g.metrics.bass *= 0.82;
-                    g.metrics.mid *= 0.82;
-                    g.metrics.treble *= 0.82;
+                    let decay = |v: f32| {
+                        let next = v * 0.82;
+                        if next < 1e-4 || !next.is_finite() { 0.0 } else { next }
+                    };
+                    g.metrics.level = decay(g.metrics.level);
+                    g.metrics.bass = decay(g.metrics.bass);
+                    g.metrics.mid = decay(g.metrics.mid);
+                    g.metrics.treble = decay(g.metrics.treble);
                     g.metrics.beat = 0.0;
                     g.metrics.is_fft = true;
                 }
@@ -472,5 +498,29 @@ fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
             i += len;
         }
         len <<= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fft_radix2_zero_and_sine_are_finite_and_peak_at_expected_bin() {
+        let mut re = [0.0_f32; 64];
+        let mut im = [0.0_f32; 64];
+        fft_radix2(&mut re, &mut im);
+        assert!(re.iter().all(|v| v.is_finite() && *v == 0.0));
+
+        // Bin 4 cosine wave
+        for (i, slot) in re.iter_mut().enumerate() {
+            *slot = (TAU * 4.0 * i as f32 / 64.0).cos();
+        }
+        im.fill(0.0);
+        fft_radix2(&mut re, &mut im);
+        let mag = |k: usize| (re[k] * re[k] + im[k] * im[k]).sqrt();
+        assert!(mag(4) > 30.0);
+        assert!(mag(0) < 1e-3);
+        assert!(mag(10) < 1e-3);
     }
 }

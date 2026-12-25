@@ -1,14 +1,11 @@
 use eframe::egui::{
-    self, Align, Color32, ColorImage, FontFamily, FontId, Frame, Id, Key, Layout, Margin, Rect,
+    self, Align, Color32, ColorImage, FontFamily, FontId, Frame, Key, Layout, Margin, Rect,
     RichText, Rounding, Sense, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
-use mono_core::theme::{
-    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS, BG_CARD,
-    BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
-use mono_core::updater::{open_url, UpdaterHandle};
+use mono_core::theme::{active_tokens, font_mono_medium, handle_frameless_resize, ThemeSync};
+use mono_core::updater::UpdaterHandle;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,9 +20,9 @@ use crate::model::{
 use crate::protocol::{hsv_to_rgb, rgb_to_hsv, ChannelOrder, HARDWARE_EFFECTS};
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, park_hwnd_offscreen,
-    position_hwnd_on_cursor_monitor, set_autostart, set_hwnd_topmost, show_hwnd_on_cursor_monitor,
-    spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
+    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, is_autostart_enabled,
+    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart, set_hwnd_topmost,
+    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +38,11 @@ pub struct MonoledApp {
     shared: Arc<LedShared>,
     cmd_tx: Sender<LedCmd>,
     _instance_guard: Arc<SingleInstanceGuard>,
+    _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    shutdown_requested: Arc<AtomicBool>,
     tray: Option<AppTray>,
     updater: UpdaterHandle,
+    theme: ThemeSync,
     hwnd: isize,
     tab: Tab,
     dwm_applied: bool,
@@ -80,11 +80,7 @@ impl MonoledApp {
         screenshot_path: Option<String>,
         screenshot_wait_ble: bool,
     ) -> Self {
-        configure_fonts_and_style(
-            &cc.egui_ctx,
-            include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-        );
+        let theme = ThemeSync::load_and_apply(&cc.egui_ctx);
 
         let hwnd = cc
             .window_handle()
@@ -100,7 +96,7 @@ impl MonoledApp {
             park_hwnd_offscreen(hwnd);
         } else {
             position_hwnd_on_cursor_monitor(hwnd);
-            apply_dwm_style(hwnd);
+            apply_dwm_style_for_theme(hwnd, theme.tokens.is_dark, theme.tokens.border_colorref());
         }
 
         // Re-enumerate monitors now that eframe/winit has enabled Per-Monitor DPI awareness
@@ -171,12 +167,26 @@ impl MonoledApp {
 
         let wheel_tex = Some(build_color_wheel_texture(&cc.egui_ctx, 360));
 
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let _shutdown_listener = mono_core::win::GracefulShutdownListener::spawn({
+            let flag = shutdown_requested.clone();
+            let ctx_s = cc.egui_ctx.clone();
+            move || {
+                flag.store(true, Ordering::SeqCst);
+                wake_hidden_hwnd(hwnd);
+                ctx_s.request_repaint();
+            }
+        });
+
         Self {
             shared,
             cmd_tx,
             _instance_guard: guard,
+            _shutdown_listener,
+            shutdown_requested,
             tray,
             updater,
+            theme,
             hwnd,
             tab: Tab::Light,
             dwm_applied: !start_minimized,
@@ -220,6 +230,7 @@ impl MonoledApp {
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
         self.shared.visible.store(show, Ordering::Relaxed);
         if show {
+            self.theme.sync_now(ctx, self.hwnd);
             if !self.was_visible {
                 self.was_visible = true;
                 self.pending_reveal = true;
@@ -229,7 +240,11 @@ impl MonoledApp {
             } else {
                 let pinned = self.shared.pinned.load(Ordering::Relaxed);
                 show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(
+                    self.hwnd,
+                    self.theme.tokens.is_dark,
+                    self.theme.tokens.border_colorref(),
+                );
                 self.shown_at = Instant::now();
                 self.dwm_applied = true;
                 self.repaint_burst = 2;
@@ -335,11 +350,11 @@ impl MonoledApp {
                     LedMode::Color => lang.pick("Цвет", "Color"),
                 };
                 let tip = if !conn {
-                    format!("monoled · {}", lang.pick("нет связи", "offline"))
+                    format!("mono.led · {}", lang.pick("нет связи", "offline"))
                 } else if !power {
-                    format!("monoled · {}", lang.pick("выкл", "off"))
+                    format!("mono.led · {}", lang.pick("выкл", "off"))
                 } else {
-                    format!("monoled · {}% · {}", br, mode_str)
+                    format!("mono.led · {}% · {}", br, mode_str)
                 };
                 tray.set_tooltip(&tip);
             }
@@ -347,6 +362,7 @@ impl MonoledApp {
     }
 
     fn render_top_bar(&mut self, ctx: &egui::Context, snap: &BleSnapshot, settings: &LedSettings) {
+        let th = self.theme.tokens;
         let lang = settings.lang;
         let is_pinned = self.shared.pinned.load(Ordering::Relaxed);
         let power = settings.state.power;
@@ -354,15 +370,15 @@ impl MonoledApp {
             let (r, g, b) = snap.live_rgb;
             Color32::from_rgb(r, g, b)
         } else {
-            TEXT_MUTED
+            th.muted
         };
 
         egui::TopBottomPanel::top("monoled_top")
             .frame(
                 Frame::none()
-                    .fill(BG_CANVAS)
+                    .fill(th.bg)
                     .inner_margin(Margin::symmetric(16.0, 10.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                    .stroke(Stroke::new(1.0_f32, th.border)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -378,10 +394,9 @@ impl MonoledApp {
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("monoled")
-                                    .font(FontId::new(15.0, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY)
-                                    .strong(),
+                                RichText::new("mono.led")
+                                    .font(font_mono_medium(15.0))
+                                    .color(th.text),
                             );
                         })
                         .response
@@ -401,12 +416,12 @@ impl MonoledApp {
                     let pwr_btn = egui::Button::new(
                         RichText::new(pwr_txt)
                             .font(FontId::new(10.5, FontFamily::Monospace))
-                            .color(if power { TEXT_PRIMARY } else { TEXT_MUTED }),
+                            .color(if power { th.text } else { th.muted }),
                     )
-                    .fill(BG_SURFACE)
+                    .fill(th.elevated)
                     .stroke(Stroke::new(
                         1.0_f32,
-                        if power { BORDER_STRONG } else { BORDER_SUBTLE },
+                        if power { th.border_strong } else { th.border },
                     ))
                     .rounding(Rounding::same(6.0))
                     .min_size(Vec2::new(0.0, 24.0));
@@ -437,23 +452,23 @@ impl MonoledApp {
                         (Tab::Settings, lang.pick("Настройки", "Settings")),
                     ];
 
-                    for (t, label) in tabs {
-                        let active = self.tab == t;
+                    for (tab, label) in tabs {
+                        let active = self.tab == tab;
                         let btn = egui::Button::new(
                             RichText::new(label)
                                 .font(FontId::new(12.0, FontFamily::Proportional))
-                                .color(if active { BG_CANVAS } else { TEXT_SECONDARY }),
+                                .color(if active { th.accent_fg } else { th.muted }),
                         )
-                        .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
+                        .fill(if active { th.accent } else { th.elevated })
                         .stroke(Stroke::new(
                             1.0_f32,
-                            if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                            if active { th.accent } else { th.border },
                         ))
-                        .rounding(Rounding::same(7.0))
+                        .rounding(Rounding::same(th.radius_control))
                         .min_size(Vec2::new(0.0, 28.0));
                         if ui.add(btn).clicked() {
-                            self.tab = t;
-                            if t == Tab::Sync {
+                            self.tab = tab;
+                            if tab == Tab::Sync {
                                 self.shared.refresh_monitors();
                             }
                         }
@@ -464,10 +479,10 @@ impl MonoledApp {
                         let hide_btn = egui::Button::new(
                             RichText::new("—")
                                 .font(FontId::new(12.0, FontFamily::Monospace))
-                                .color(TEXT_SECONDARY),
+                                .color(th.muted),
                         )
-                        .fill(BG_SURFACE)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .fill(th.elevated)
+                        .stroke(Stroke::new(1.0_f32, th.border))
                         .rounding(Rounding::same(6.0))
                         .min_size(Vec2::new(28.0, 26.0));
                         if ui.add(hide_btn).clicked() {
@@ -477,12 +492,12 @@ impl MonoledApp {
                         let pin_btn = egui::Button::new(
                             RichText::new("pin")
                                 .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(if is_pinned { BG_CANVAS } else { TEXT_SECONDARY }),
+                                .color(if is_pinned { th.accent_fg } else { th.muted }),
                         )
-                        .fill(if is_pinned { TEXT_PRIMARY } else { BG_SURFACE })
+                        .fill(if is_pinned { th.accent } else { th.elevated })
                         .stroke(Stroke::new(
                             1.0_f32,
-                            if is_pinned { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                            if is_pinned { th.accent } else { th.border },
                         ))
                         .rounding(Rounding::same(6.0))
                         .min_size(Vec2::new(36.0, 26.0));
@@ -521,6 +536,7 @@ impl MonoledApp {
     // =========================================================================
 
     fn render_light_tab(&mut self, ui: &mut egui::Ui, snap: &BleSnapshot, settings: &LedSettings) {
+        let th = self.theme.tokens;
         let lang = settings.lang;
         let st = &settings.state;
 
@@ -542,7 +558,7 @@ impl MonoledApp {
                                             "NO LED STRIP PAIRED YET",
                                         ))
                                         .font(FontId::new(10.5, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(th.muted),
                                     );
                                     ui.add_space(2.0);
                                     ui.add(
@@ -552,7 +568,7 @@ impl MonoledApp {
                                                 "Click Scan to discover nearby ELK-BLEDOM / Lotus Lantern strips over Bluetooth LE.",
                                             ))
                                             .font(FontId::new(12.5, FontFamily::Proportional))
-                                            .color(TEXT_SECONDARY),
+                                            .color(th.muted),
                                         )
                                         .wrap(),
                                     );
@@ -597,7 +613,7 @@ impl MonoledApp {
                             ui.label(
                                 RichText::new(lang.pick("ЦВЕТ", "COLOR"))
                                     .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let (sw_rect, _) =
@@ -610,7 +626,7 @@ impl MonoledApp {
                                 ui.painter().rect_stroke(
                                     sw_rect,
                                     Rounding::same(4.0),
-                                    Stroke::new(1.0_f32, BORDER_STRONG),
+                                    Stroke::new(1.0_f32, th.border_strong),
                                 );
                             });
                         });
@@ -644,7 +660,7 @@ impl MonoledApp {
                             ui.label(
                                 RichText::new("HEX")
                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                             );
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.hex_buf)
@@ -684,8 +700,8 @@ impl MonoledApp {
                                         .enumerate()
                                 {
                                     Frame::none()
-                                        .fill(BG_SURFACE)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .fill(th.elevated)
+                                        .stroke(Stroke::new(1.0_f32, th.border))
                                         .rounding(Rounding::same(6.0))
                                         .inner_margin(Margin::symmetric(5.0, 4.0))
                                         .show(&mut cols[idx], |ui| {
@@ -696,7 +712,7 @@ impl MonoledApp {
                                                             10.5,
                                                             FontFamily::Monospace,
                                                         ))
-                                                        .color(TEXT_MUTED),
+                                                        .color(th.muted),
                                                 );
                                                 if ui
                                                     .add(
@@ -736,11 +752,11 @@ impl MonoledApp {
                     mono_card(ui, |ui| {
                         ui.horizontal(|ui| {
                             let status_col = if snap.connected {
-                                TEXT_PRIMARY
+                                th.ok
                             } else if snap.connecting {
-                                TEXT_SECONDARY
+                                th.warn
                             } else {
-                                TEXT_MUTED
+                                th.muted
                             };
                             let (dot_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
@@ -774,7 +790,7 @@ impl MonoledApp {
                             ui.label(
                                 RichText::new(conn_txt)
                                     .font(FontId::new(13.0, FontFamily::Proportional))
-                                    .color(TEXT_PRIMARY)
+                                    .color(th.text)
                                     .strong(),
                             );
 
@@ -792,15 +808,15 @@ impl MonoledApp {
                                 let pbtn = egui::Button::new(
                                     RichText::new(label)
                                         .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(if st.power { BG_CANVAS } else { TEXT_SECONDARY })
+                                        .color(if st.power { th.accent_fg } else { th.muted })
                                         .strong(),
                                 )
-                                .fill(if st.power { TEXT_PRIMARY } else { BG_SURFACE })
+                                .fill(if st.power { th.accent } else { th.elevated })
                                 .stroke(Stroke::new(
                                     1.0_f32,
-                                    if st.power { TEXT_PRIMARY } else { BORDER_STRONG },
+                                    if st.power { th.accent } else { th.border_strong },
                                 ))
-                                .rounding(Rounding::same(7.0))
+                                .rounding(Rounding::same(th.radius_control))
                                 .min_size(Vec2::new(62.0, 28.0));
                                 if ui.add(pbtn).clicked() {
                                     let _ = self.cmd_tx.send(LedCmd::TogglePower);
@@ -828,13 +844,13 @@ impl MonoledApp {
                             ui.label(
                                 RichText::new(lang.pick("ЯРКОСТЬ", "BRIGHTNESS"))
                                     .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format!("{}%", st.brightness))
                                         .font(FontId::new(12.5, FontFamily::Monospace))
-                                        .color(TEXT_PRIMARY),
+                                        .color(th.text),
                                 );
                             });
                         });
@@ -857,13 +873,13 @@ impl MonoledApp {
                             ui.label(
                                 RichText::new(lang.pick("ТЕМПЕРАТУРА БЕЛОГО", "COLOR TEMPERATURE"))
                                     .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format!("{} K", st.kelvin))
                                         .font(FontId::new(12.5, FontFamily::Monospace))
-                                        .color(TEXT_PRIMARY),
+                                        .color(th.text),
                                 );
                             });
                         });
@@ -888,7 +904,7 @@ impl MonoledApp {
                             ui.label(
                                 RichText::new(lang.pick("ПРЕСЕТЫ", "PRESETS"))
                                     .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ghost_btn(ui, lang.pick("+ Сохранить", "+ Save"), true) {
@@ -947,12 +963,12 @@ impl MonoledApp {
                                             && st.b == p.b;
                                         let mut apply_clicked = false;
                                         Frame::none()
-                                            .fill(BG_SURFACE)
+                                            .fill(th.elevated)
                                             .stroke(Stroke::new(
                                                 1.0_f32,
-                                                if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                                                if active { th.text } else { th.border },
                                             ))
-                                            .rounding(Rounding::same(8.0))
+                                            .rounding(Rounding::same(th.radius_control))
                                             .inner_margin(Margin::symmetric(8.0, 6.0))
                                             .show(&mut cols[c_idx], |ui| {
                                                 ui.set_width(ui.available_width());
@@ -981,7 +997,7 @@ impl MonoledApp {
                                                                                 11.5,
                                                                                 FontFamily::Proportional,
                                                                             ))
-                                                                            .color(TEXT_PRIMARY),
+                                                                            .color(th.text),
                                                                     )
                                                                     .truncate()
                                                                     .selectable(false),
@@ -1002,7 +1018,7 @@ impl MonoledApp {
                                                                     .add(
                                                                         egui::Button::new(
                                                                             RichText::new("×")
-                                                                                .color(TEXT_MUTED)
+                                                                                .color(th.muted)
                                                                                 .size(12.0),
                                                                         )
                                                                         .frame(false),
@@ -1048,6 +1064,7 @@ impl MonoledApp {
     // =========================================================================
 
     fn render_effects_tab(&mut self, ui: &mut egui::Ui, settings: &LedSettings) {
+        let th = self.theme.tokens;
         let lang = settings.lang;
         let st = &settings.state;
 
@@ -1063,7 +1080,7 @@ impl MonoledApp {
                             ui.label(
                                 RichText::new(lang.pick("ПЛАВНЫЕ АНИМАЦИИ", "SMOOTH ANIMATIONS"))
                                     .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                             );
                             ui.add(
                                 egui::Label::new(
@@ -1072,7 +1089,7 @@ impl MonoledApp {
                                         "Streamed live over BLE for silky transitions",
                                     ))
                                     .font(FontId::new(11.5, FontFamily::Proportional))
-                                    .color(TEXT_SECONDARY),
+                                    .color(th.muted),
                                 )
                                 .wrap(),
                             );
@@ -1082,7 +1099,7 @@ impl MonoledApp {
                         ui.label(
                             RichText::new(format!("{}%", st.sw_speed))
                                 .font(FontId::new(12.0, FontFamily::Monospace))
-                                .color(TEXT_PRIMARY),
+                                .color(th.text),
                         );
                         let mut sp_f = (st.sw_speed as f32 - 5.0) / 95.0;
                         let (ch, rel) = monochrome_slider(ui, &mut sp_f, 130.0, None);
@@ -1093,7 +1110,7 @@ impl MonoledApp {
                         ui.label(
                             RichText::new(lang.pick("Скорость", "Speed"))
                                 .font(FontId::new(11.0, FontFamily::Proportional))
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                         );
                     });
                 });
@@ -1106,19 +1123,24 @@ impl MonoledApp {
                             let ef = SwEffect::ALL[row * 2 + col];
                             let active =
                                 st.power && st.mode == LedMode::SwEffect && st.sw_effect == ef;
-                            let fill = if active { TEXT_PRIMARY } else { BG_SURFACE };
-                            let stroke = if active { TEXT_PRIMARY } else { BORDER_SUBTLE };
-                            let title_col = if active { BG_CANVAS } else { TEXT_PRIMARY };
+                            let fill = if active { th.accent } else { th.elevated };
+                            let stroke = if active { th.accent } else { th.border };
+                            let title_col = if active { th.accent_fg } else { th.text };
                             let desc_col = if active {
-                                Color32::from_rgb(50, 50, 58)
+                                Color32::from_rgba_unmultiplied(
+                                    th.accent_fg.r(),
+                                    th.accent_fg.g(),
+                                    th.accent_fg.b(),
+                                    195,
+                                )
                             } else {
-                                TEXT_MUTED
+                                th.muted
                             };
 
                             let resp = Frame::none()
                                 .fill(fill)
                                 .stroke(Stroke::new(1.0_f32, stroke))
-                                .rounding(Rounding::same(9.0))
+                                .rounding(Rounding::same(th.radius_control))
                                 .inner_margin(Margin::symmetric(12.0, 9.0))
                                 .show(&mut cols[col], |ui| {
                                     ui.set_width(ui.available_width());
@@ -1161,7 +1183,7 @@ impl MonoledApp {
                                     "HARDWARE CONTROLLER MODES (LOTUS LANTERN)",
                                 ))
                                 .font(FontId::new(10.5, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                             );
                             ui.add(
                                 egui::Label::new(
@@ -1170,7 +1192,7 @@ impl MonoledApp {
                                         "Executed on the strip controller itself — runs even when PC is off",
                                     ))
                                     .font(FontId::new(11.5, FontFamily::Proportional))
-                                    .color(TEXT_SECONDARY),
+                                    .color(th.muted),
                                 )
                                 .wrap(),
                             );
@@ -1180,7 +1202,7 @@ impl MonoledApp {
                         ui.label(
                             RichText::new(format!("{}%", st.hw_speed))
                                 .font(FontId::new(12.0, FontFamily::Monospace))
-                                .color(TEXT_PRIMARY),
+                                .color(th.text),
                         );
                         let mut sp_f = st.hw_speed as f32 / 100.0;
                         let (ch, rel) = monochrome_slider(ui, &mut sp_f, 130.0, None);
@@ -1195,7 +1217,7 @@ impl MonoledApp {
                         ui.label(
                             RichText::new(lang.pick("Скорость", "Speed"))
                                 .font(FontId::new(11.0, FontFamily::Proportional))
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                         );
                     });
                 });
@@ -1215,14 +1237,14 @@ impl MonoledApp {
                                 let btn = egui::Button::new(
                                     RichText::new(ef.name(lang))
                                         .font(FontId::new(11.5, FontFamily::Proportional))
-                                        .color(if active { BG_CANVAS } else { TEXT_PRIMARY }),
+                                        .color(if active { th.accent_fg } else { th.text }),
                                 )
-                                .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
+                                .fill(if active { th.accent } else { th.elevated })
                                 .stroke(Stroke::new(
                                     1.0_f32,
-                                    if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                                    if active { th.accent } else { th.border },
                                 ))
-                                .rounding(Rounding::same(7.0))
+                                .rounding(Rounding::same(th.radius_control))
                                 .min_size(Vec2::new(cols[c_idx].available_width(), 30.0));
                                 if cols[c_idx].add(btn).clicked() {
                                     let _ = self.cmd_tx.send(LedCmd::SetHwEffect(ef.code));
@@ -1241,6 +1263,7 @@ impl MonoledApp {
     // =========================================================================
 
     fn render_sync_tab(&mut self, ui: &mut egui::Ui, snap: &BleSnapshot, settings: &LedSettings) {
+        let th = self.theme.tokens;
         let lang = settings.lang;
         let st = &settings.state;
         let ambi_on = st.power && st.mode == LedMode::Ambilight;
@@ -1261,14 +1284,14 @@ impl MonoledApp {
                     let preview_col = if ambi_on {
                         Color32::from_rgb(snap.live_rgb.0, snap.live_rgb.1, snap.live_rgb.2)
                     } else {
-                        BG_SURFACE
+                        th.elevated
                     };
                     ui.painter()
-                        .rect_filled(orb_rect, Rounding::same(9.0), preview_col);
+                        .rect_filled(orb_rect, Rounding::same(th.radius_control), preview_col);
                     ui.painter().rect_stroke(
                         orb_rect,
-                        Rounding::same(9.0),
-                        Stroke::new(1.0_f32, if ambi_on { TEXT_PRIMARY } else { BORDER_STRONG }),
+                        Rounding::same(th.radius_control),
+                        Stroke::new(1.0_f32, if ambi_on { th.text } else { th.border_strong }),
                     );
 
                     ui.add_space(6.0);
@@ -1284,7 +1307,7 @@ impl MonoledApp {
                                         "AMBILIGHT · SCREEN SYNC",
                                     ))
                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY)
+                                    .color(th.text)
                                     .strong(),
                                 );
                                 mini_tag(ui, "Ctrl+Alt+E");
@@ -1296,7 +1319,7 @@ impl MonoledApp {
                                         "Oklab background clustering (<0.5 ms/frame) · HUD/bar rejection · LED white balance",
                                     ))
                                     .font(FontId::new(11.5, FontFamily::Proportional))
-                                    .color(TEXT_SECONDARY),
+                                    .color(th.muted),
                                 )
                                 .wrap(),
                             );
@@ -1325,7 +1348,7 @@ impl MonoledApp {
                     ui.label(
                         RichText::new(lang.pick("Зона:", "Zone:"))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(th.muted),
                     );
                     for z in AmbilightZone::ALL {
                         if pill_option(ui, z.label(lang), ambi.zone == z) {
@@ -1342,7 +1365,7 @@ impl MonoledApp {
                     ui.label(
                         RichText::new(lang.pick("Режим:", "Algo:"))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(th.muted),
                     );
                     for a in AmbilightAlgo::ALL {
                         if pill_option_hint(ui, a.label(lang), ambi.algo == a, a.tooltip(lang)) {
@@ -1355,7 +1378,7 @@ impl MonoledApp {
                     ui.label(
                         RichText::new(lang.pick("Монитор:", "Display:"))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(th.muted),
                     );
                     if pill_option(ui, lang.pick("Основной", "Primary"), ambi.monitor_index == -1) {
                         ambi.monitor_index = -1;
@@ -1383,7 +1406,7 @@ impl MonoledApp {
                     ui.label(
                         RichText::new(lang.pick("Фильтры:", "Filters:"))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(th.muted),
                     );
                     if pill_option_hint(
                         ui,
@@ -1514,7 +1537,7 @@ impl MonoledApp {
                 ui.add_space(10.0);
                 let (sep_rect, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().rect_filled(sep_rect, Rounding::ZERO, BORDER_SUBTLE);
+                ui.painter().rect_filled(sep_rect, Rounding::ZERO, th.border);
                 ui.add_space(8.0);
 
                 let mut wb_changed = false;
@@ -1525,7 +1548,7 @@ impl MonoledApp {
                             "LED WHITE BALANCE CALIBRATION",
                         ))
                         .font(FontId::new(10.0, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let is_warm = (ambi.wb_r - 1.0).abs() < 0.02
@@ -1612,13 +1635,13 @@ impl MonoledApp {
                                     ui.label(
                                         RichText::new(lbl)
                                             .font(FontId::new(11.0, FontFamily::Monospace))
-                                            .color(TEXT_SECONDARY),
+                                            .color(th.muted),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
                                             RichText::new(format!("{}%", (*val * 100.0).round() as u32))
                                                 .font(FontId::new(11.0, FontFamily::Monospace))
-                                                .color(TEXT_PRIMARY),
+                                                .color(th.text),
                                         );
                                     });
                                 });
@@ -1628,7 +1651,7 @@ impl MonoledApp {
                                     ui,
                                     &mut f,
                                     w,
-                                    Some((Color32::from_rgb(45, 45, 52), tint)),
+                                    Some((th.elevated, tint)),
                                 );
                                 if ch {
                                     *val = (0.30 + f * 0.70).clamp(0.30, 1.0);
@@ -1672,7 +1695,7 @@ impl MonoledApp {
                                         "MUSIC SYNC · WASAPI LOOPBACK FFT",
                                     ))
                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY)
+                                    .color(th.text)
                                     .strong(),
                                 );
                                 mini_tag(ui, "Ctrl+Alt+B");
@@ -1687,7 +1710,7 @@ impl MonoledApp {
                                         "System audio loopback (no mic) with 1024-pt FFT, auto-gain (AGC) & auto device tracking",
                                     ))
                                     .font(FontId::new(11.5, FontFamily::Proportional))
-                                    .color(TEXT_SECONDARY),
+                                    .color(th.muted),
                                 )
                                 .wrap(),
                             );
@@ -1716,7 +1739,7 @@ impl MonoledApp {
                     ui.label(
                         RichText::new(lang.pick("Стиль:", "Style:"))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(th.muted),
                     );
                     for st_opt in MusicStyle::ALL {
                         if pill_option(ui, st_opt.title(lang), mcfg.style == st_opt) {
@@ -1828,6 +1851,7 @@ impl MonoledApp {
     // =========================================================================
 
     fn render_devices_tab(&mut self, ui: &mut egui::Ui, snap: &BleSnapshot, settings: &LedSettings) {
+        let th = self.theme.tokens;
         let lang = settings.lang;
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1842,7 +1866,7 @@ impl MonoledApp {
                             ui.label(
                                 RichText::new(lang.pick("СОХРАНЁННЫЕ ЛЕНТЫ", "SAVED STRIPS"))
                                     .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                             );
                             ui.add(
                                 egui::Label::new(
@@ -1851,7 +1875,7 @@ impl MonoledApp {
                                         "Only connects to enabled strips here — ignores other strips nearby",
                                     ))
                                     .font(FontId::new(11.5, FontFamily::Proportional))
-                                    .color(TEXT_SECONDARY),
+                                    .color(th.muted),
                                 )
                                 .wrap(),
                             );
@@ -1889,7 +1913,7 @@ impl MonoledApp {
                             "No saved strips yet. Click Scan Bluetooth (make sure the strip is disconnected from your phone app).",
                         ))
                         .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                     );
                 } else {
                     let mut reload = false;
@@ -1897,16 +1921,16 @@ impl MonoledApp {
 
                     for dev in &snap.devices {
                         Frame::none()
-                            .fill(BG_SURFACE)
+                            .fill(th.elevated)
                             .stroke(Stroke::new(
                                 1.0_f32,
                                 if dev.connected {
-                                    BORDER_STRONG
+                                    th.border_strong
                                 } else {
-                                    BORDER_SUBTLE
+                                    th.border
                                 },
                             ))
-                            .rounding(Rounding::same(9.0))
+                            .rounding(Rounding::same(th.radius_control))
                             .inner_margin(Margin::symmetric(12.0, 9.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1916,11 +1940,11 @@ impl MonoledApp {
                                         dr.center(),
                                         3.5,
                                         if dev.connected {
-                                            TEXT_PRIMARY
+                                            th.ok
                                         } else if dev.connecting {
-                                            TEXT_SECONDARY
+                                            th.warn
                                         } else {
-                                            TEXT_MUTED
+                                            th.muted
                                         },
                                     );
 
@@ -1957,7 +1981,7 @@ impl MonoledApp {
                                                 ui.label(
                                                     RichText::new(&dev.name)
                                                         .font(FontId::new(13.0, FontFamily::Proportional))
-                                                        .color(TEXT_PRIMARY)
+                                                        .color(th.text)
                                                         .strong(),
                                                 );
                                                 let st_tag = if dev.connected {
@@ -1982,7 +2006,7 @@ impl MonoledApp {
                                                 }
                                             ))
                                             .font(FontId::new(11.0, FontFamily::Monospace))
-                                            .color(TEXT_MUTED),
+                                            .color(th.muted),
                                         );
                                         if !dev.connected
                                             && !dev.connecting
@@ -1992,7 +2016,7 @@ impl MonoledApp {
                                             ui.label(
                                                 RichText::new(err_txt)
                                                     .font(FontId::new(10.5, FontFamily::Proportional))
-                                                    .color(Color32::from_rgb(215, 130, 115)),
+                                                    .color(th.danger),
                                             );
                                         }
                                     });
@@ -2085,7 +2109,7 @@ impl MonoledApp {
                             "NEARBY BLUETOOTH LE DEVICES",
                         ))
                         .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                     );
                     ui.label(
                         RichText::new(lang.pick(
@@ -2093,7 +2117,7 @@ impl MonoledApp {
                             "Read-only discovery — nothing is sent until you explicitly click Blink or Add",
                         ))
                         .font(FontId::new(11.5, FontFamily::Proportional))
-                        .color(TEXT_SECONDARY),
+                        .color(th.muted),
                     );
                     ui.add_space(8.0);
 
@@ -2104,7 +2128,7 @@ impl MonoledApp {
                                 "Scanning nearby Bluetooth LE devices (5s)…",
                             ))
                             .font(FontId::new(12.0, FontFamily::Monospace))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                         );
                     } else {
                         let saved_addrs: Vec<String> = settings
@@ -2116,9 +2140,9 @@ impl MonoledApp {
                         for d in &snap.scanned {
                             let already = saved_addrs.iter().any(|a| a == &d.address);
                             Frame::none()
-                                .fill(BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .rounding(Rounding::same(8.0))
+                                .fill(th.elevated)
+                                .stroke(Stroke::new(1.0_f32, th.border))
+                                .rounding(Rounding::same(th.radius_control))
                                 .inner_margin(Margin::symmetric(12.0, 8.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -2127,7 +2151,7 @@ impl MonoledApp {
                                                 ui.label(
                                                     RichText::new(&d.name)
                                                         .font(FontId::new(12.5, FontFamily::Proportional))
-                                                        .color(TEXT_PRIMARY)
+                                                        .color(th.text)
                                                         .strong(),
                                                 );
                                                 if d.is_lotus {
@@ -2138,7 +2162,7 @@ impl MonoledApp {
                                             ui.label(
                                                 RichText::new(&d.address)
                                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                                    .color(TEXT_MUTED),
+                                                    .color(th.muted),
                                             );
                                         });
 
@@ -2187,6 +2211,7 @@ impl MonoledApp {
     // =========================================================================
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, snap: &BleSnapshot, settings: &LedSettings) {
+        let th = self.theme.tokens;
         let lang = settings.lang;
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -2197,7 +2222,7 @@ impl MonoledApp {
                         ui.label(
                             RichText::new(lang.pick("ТАЙМЕР ВЫКЛЮЧЕНИЯ", "SLEEP TIMER"))
                                 .font(FontId::new(10.5, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                         );
                         ui.label(
                             RichText::new(lang.pick(
@@ -2205,7 +2230,7 @@ impl MonoledApp {
                                 "Automatically turns off all connected strips after countdown",
                             ))
                             .font(FontId::new(11.5, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2217,7 +2242,7 @@ impl MonoledApp {
                         ui.label(
                             RichText::new(t_txt)
                                 .font(FontId::new(14.0, FontFamily::Monospace))
-                                .color(TEXT_PRIMARY)
+                                .color(th.text)
                                 .strong(),
                         );
                     });
@@ -2252,7 +2277,7 @@ impl MonoledApp {
                 ui.label(
                     RichText::new(lang.pick("ОБЩИЕ НАСТРОЙКИ", "GENERAL"))
                         .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                 );
                 ui.add_space(8.0);
 
@@ -2261,7 +2286,7 @@ impl MonoledApp {
                     ui.label(
                         RichText::new(lang.pick("Язык интерфейса", "Interface language"))
                             .font(FontId::new(12.5, FontFamily::Proportional))
-                            .color(TEXT_PRIMARY),
+                            .color(th.text),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         for l in Lang::ALL {
@@ -2407,84 +2432,9 @@ impl MonoledApp {
                     }
                 }
 
-                // Inline update status & manual check row
-                let upd = self.updater.snapshot();
+                // Flat in-app update status & manual check row
                 ui.add_space(4.0);
-                Frame::none()
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::symmetric(10.0, 8.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let status_txt = if upd.checking {
-                                lang.pick("Проверка GitHub Releases…", "Checking GitHub Releases…")
-                                    .to_string()
-                            } else if let Some(ref info) = upd.info {
-                                if info.is_newer {
-                                    format!(
-                                        "{} {} (текущая v{})",
-                                        lang.pick("Доступен релиз", "Release available"),
-                                        info.latest_tag,
-                                        env!("CARGO_PKG_VERSION")
-                                    )
-                                } else {
-                                    format!(
-                                        "v{} · {}",
-                                        env!("CARGO_PKG_VERSION"),
-                                        lang.pick("актуальная версия", "up to date")
-                                    )
-                                }
-                            } else if upd.last_error.is_some() {
-                                lang.pick(
-                                    "Не удалось проверить обновления",
-                                    "Could not reach GitHub",
-                                )
-                                .to_string()
-                            } else {
-                                format!("v{}", env!("CARGO_PKG_VERSION"))
-                            };
-                            ui.label(
-                                RichText::new(status_txt)
-                                    .font(FontId::new(11.5, FontFamily::Monospace))
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ghost_btn(
-                                    ui,
-                                    lang.pick("Проверить", "Check now"),
-                                    !upd.checking,
-                                ) {
-                                    self.updater.check_now();
-                                }
-                                if let Some(ref info) = upd.info {
-                                    if info.is_newer {
-                                        if primary_pill_btn(
-                                            ui,
-                                            lang.pick("Обновить", "Update"),
-                                            true,
-                                        ) {
-                                            self.updater.open_modal();
-                                        }
-                                        let skipped =
-                                            info.latest_tag == settings.skipped_update_tag;
-                                        if !skipped
-                                            && ghost_btn(
-                                                ui,
-                                                lang.pick("Скрыть", "Skip"),
-                                                true,
-                                            )
-                                        {
-                                            if let Ok(mut s) = self.shared.settings.lock() {
-                                                s.skipped_update_tag = info.latest_tag.clone();
-                                                s.save();
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                        });
-                    });
+                mono_core::widgets::update_settings_row(ui, &self.updater, lang == Lang::Ru);
             });
 
             ui.add_space(12.0);
@@ -2495,7 +2445,7 @@ impl MonoledApp {
                     ui.label(
                         RichText::new(lang.pick("ГОРЯЧИЕ КЛАВИШИ", "GLOBAL HOTKEYS"))
                             .font(FontId::new(10.5, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(th.muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let status = if settings.hotkeys_enabled {
@@ -2506,7 +2456,7 @@ impl MonoledApp {
                         ui.label(
                             RichText::new(status)
                                 .font(FontId::new(10.5, FontFamily::Proportional))
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                         );
                     });
                 });
@@ -2527,22 +2477,22 @@ impl MonoledApp {
                 for (key_txt, desc, flag) in binds {
                     let active = master_on && *flag;
                     Frame::none()
-                        .fill(BG_SURFACE)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .rounding(Rounding::same(7.0))
+                        .fill(th.elevated)
+                        .stroke(Stroke::new(1.0_f32, th.border))
+                        .rounding(Rounding::same(th.radius_control))
                         .inner_margin(Margin::symmetric(10.0, 6.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(key_txt)
                                         .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                                        .color(if active { th.text } else { th.muted }),
                                 );
                                 ui.add_space(8.0);
                                 ui.label(
                                     RichText::new(desc)
                                         .font(FontId::new(11.5, FontFamily::Proportional))
-                                        .color(if active { TEXT_SECONDARY } else { TEXT_MUTED }),
+                                        .color(if active { th.text } else { th.muted }),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.add_enabled_ui(master_on, |ui| {
@@ -2584,7 +2534,7 @@ impl MonoledApp {
                                         env!("CARGO_PKG_VERSION")
                                     ))
                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(th.muted),
                                 )
                                 .truncate(),
                             );
@@ -2592,7 +2542,7 @@ impl MonoledApp {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let quit_ctx = ui.ctx().clone();
-                        if ghost_btn(ui, lang.pick("Выйти из monoled", "Quit monoled"), true) {
+                        if ghost_btn(ui, lang.pick("Выйти из mono.led", "Quit mono.led"), true) {
                             self.quit_app(&quit_ctx);
                         }
                         if ghost_btn(ui, lang.pick("Папка настроек", "Data folder"), true) {
@@ -2616,6 +2566,7 @@ impl MonoledApp {
         size: f32,
         cur_rgb: (u8, u8, u8),
     ) -> Option<(u8, u8, u8, bool)> {
+        let th = self.theme.tokens;
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
         let center = rect.center();
         let radius = size * 0.5;
@@ -2631,7 +2582,7 @@ impl MonoledApp {
 
         // Crisp subtle zinc border ring
         ui.painter()
-            .circle_stroke(center, radius - 0.5, Stroke::new(1.0_f32, BORDER_STRONG));
+            .circle_stroke(center, radius - 0.5, Stroke::new(1.0_f32, th.border_strong));
 
         let (h, s, _) = rgb_to_hsv(cur_rgb.0, cur_rgb.1, cur_rgb.2);
         let angle = h * std::f32::consts::TAU;
@@ -2646,9 +2597,9 @@ impl MonoledApp {
             Color32::from_rgb(cur_rgb.0, cur_rgb.1, cur_rgb.2),
         );
         ui.painter()
-            .circle_stroke(handle_pos, 9.0, Stroke::new(2.0_f32, BG_CANVAS));
+            .circle_stroke(handle_pos, 9.0, Stroke::new(2.0_f32, th.bg));
         ui.painter()
-            .circle_stroke(handle_pos, 7.5, Stroke::new(2.0_f32, TEXT_PRIMARY));
+            .circle_stroke(handle_pos, 7.5, Stroke::new(2.0_f32, th.text));
 
         let active_drag = resp.dragged() || resp.clicked();
         let released = resp.drag_stopped() || resp.clicked();
@@ -2670,7 +2621,7 @@ impl MonoledApp {
 
 impl eframe::App for MonoledApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        clear_color()
+        self.theme.tokens.clear_color()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2710,6 +2661,12 @@ impl eframe::App for MonoledApp {
             }
         }
 
+        if self.shutdown_requested.swap(false, Ordering::SeqCst) {
+            self.tray = None;
+            self.quit_app(ctx);
+            return;
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.set_visible(ctx, false);
@@ -2723,6 +2680,7 @@ impl eframe::App for MonoledApp {
         // DWM never flashes a stale/black OpenGL back-buffer.
         if self.startup_stage >= 2 {
             if is_vis && !self.was_visible {
+                self.theme.sync_now(ctx, self.hwnd);
                 self.was_visible = true;
                 self.pending_reveal = true;
                 self.shown_at = Instant::now();
@@ -2734,8 +2692,13 @@ impl eframe::App for MonoledApp {
                 hide_hwnd(self.hwnd);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
+                self.theme.sync_now(ctx, self.hwnd);
                 show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(
+                    self.hwnd,
+                    self.theme.tokens.is_dark,
+                    self.theme.tokens.border_colorref(),
+                );
                 self.shown_at = Instant::now();
                 self.dwm_applied = true;
                 self.repaint_burst = 3;
@@ -2765,7 +2728,11 @@ impl eframe::App for MonoledApp {
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
             show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
-            apply_dwm_style(self.hwnd);
+            apply_dwm_style_for_theme(
+                self.hwnd,
+                self.theme.tokens.is_dark,
+                self.theme.tokens.border_colorref(),
+            );
             self.shown_at = Instant::now();
             self.dwm_applied = true;
             self.was_visible = true;
@@ -2773,7 +2740,11 @@ impl eframe::App for MonoledApp {
         }
 
         if is_vis && !self.pending_reveal && !self.dwm_applied {
-            apply_dwm_style(self.hwnd);
+            apply_dwm_style_for_theme(
+                self.hwnd,
+                self.theme.tokens.is_dark,
+                self.theme.tokens.border_colorref(),
+            );
             self.dwm_applied = true;
         }
 
@@ -2784,7 +2755,11 @@ impl eframe::App for MonoledApp {
                 .lock()
                 .map(|s| s.auto_hide_on_blur)
                 .unwrap_or(false);
-            if auto_hide && !is_pinned && self.shown_at.elapsed() > Duration::from_millis(380) {
+            if auto_hide
+                && !is_pinned
+                && !self.updater.snapshot().modal_open
+                && self.shown_at.elapsed() > Duration::from_millis(380)
+            {
                 let fg = get_foreground_hwnd();
                 if fg != 0 && fg != self.hwnd {
                     self.set_visible(ctx, false);
@@ -2797,7 +2772,7 @@ impl eframe::App for MonoledApp {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 if self.renaming_addr.is_some() {
                     self.renaming_addr = None;
-                } else if !ctx.wants_keyboard_input() {
+                } else if !self.updater.snapshot().modal_open && !ctx.wants_keyboard_input() {
                     self.set_visible(ctx, false);
                     is_vis = false;
                 }
@@ -2825,6 +2800,11 @@ impl eframe::App for MonoledApp {
             return;
         }
 
+        if is_vis {
+            self.theme.poll(ctx, self.hwnd);
+        }
+        let th = self.theme.tokens;
+
         if let Some((_, t)) = &self.status_toast {
             if t.elapsed() > Duration::from_secs(3) {
                 self.status_toast = None;
@@ -2849,7 +2829,7 @@ impl eframe::App for MonoledApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
-                    .fill(BG_CANVAS)
+                    .fill(th.bg)
                     .inner_margin(Margin::symmetric(16.0, 12.0)),
             )
             .show(ctx, |ui| {
@@ -2862,24 +2842,7 @@ impl eframe::App for MonoledApp {
                 }
 
                 if let Some((ref msg, _)) = self.status_toast {
-                    egui::Area::new(Id::new("monoled_toast"))
-                        .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -14.0))
-                        .show(ctx, |ui| {
-                            Frame::none()
-                                .fill(TEXT_PRIMARY)
-                                .rounding(Rounding::same(7.0))
-                                .inner_margin(Margin::symmetric(12.0, 6.0))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(msg)
-                                                .font(FontId::new(11.5, FontFamily::Proportional))
-                                                .color(BG_CANVAS),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
-                                });
-                        });
+                    mono_core::widgets::toast_overlay(ctx, "monoled_toast", msg);
                 }
             });
 
@@ -2887,7 +2850,7 @@ impl eframe::App for MonoledApp {
         mono_core::widgets::update_modal_overlay(
             ctx,
             &self.updater,
-            "monoled",
+            "mono.led",
             settings.lang == Lang::Ru,
             || {
                 restart_for_update = true;
@@ -2916,11 +2879,14 @@ impl eframe::App for MonoledApp {
                     settings.state.mode,
                     LedMode::Ambilight | LedMode::Music | LedMode::SwEffect
                 );
-            ctx.request_repaint_after(Duration::from_millis(if live || snap.scanning {
+            let delay_ms = if live || snap.scanning {
                 45
+            } else if self.status_toast.is_some() || snap.sleep_remaining_secs > 0 {
+                400
             } else {
-                250
-            }));
+                1000
+            };
+            ctx.request_repaint_after(Duration::from_millis(delay_ms));
         }
     }
 }
@@ -2930,10 +2896,11 @@ impl eframe::App for MonoledApp {
 // =============================================================================
 
 fn mono_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let th = active_tokens(ui.ctx());
     Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(11.0))
+        .fill(th.surface)
+        .stroke(Stroke::new(1.0_f32, th.border))
+        .rounding(Rounding::same(th.radius_card))
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2942,83 +2909,89 @@ fn mono_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn mini_tag(ui: &mut egui::Ui, text: &str) {
+    let th = active_tokens(ui.ctx());
     Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-        .rounding(Rounding::same(4.0))
+        .fill(th.elevated)
+        .stroke(Stroke::new(1.0_f32, th.border))
+        .rounding(Rounding::same(th.radius_kbd))
         .inner_margin(Margin::symmetric(5.0, 1.0))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
                     .font(FontId::new(9.5, FontFamily::Monospace))
-                    .color(TEXT_SECONDARY),
+                    .color(th.muted),
             );
         });
 }
 
 fn primary_pill_btn(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+    let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
         RichText::new(text)
             .font(FontId::new(11.5, FontFamily::Proportional))
-            .color(if enabled { BG_CANVAS } else { TEXT_MUTED })
+            .color(if enabled { th.accent_fg } else { th.muted })
             .strong(),
     )
-    .fill(if enabled { TEXT_PRIMARY } else { BG_SURFACE })
-    .stroke(Stroke::new(1.0_f32, if enabled { TEXT_PRIMARY } else { BORDER_SUBTLE }))
-    .rounding(Rounding::same(7.0))
+    .fill(if enabled { th.accent } else { th.elevated })
+    .stroke(Stroke::new(1.0_f32, if enabled { th.accent } else { th.border }))
+    .rounding(Rounding::same(th.radius_control))
     .min_size(Vec2::new(0.0, 26.0));
     ui.add_enabled(enabled, btn).clicked()
 }
 
 fn primary_toggle_btn(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
+    let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
         RichText::new(text)
             .font(FontId::new(12.0, FontFamily::Proportional))
-            .color(if active { BG_CANVAS } else { TEXT_PRIMARY })
+            .color(if active { th.accent_fg } else { th.text })
             .strong(),
     )
-    .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
-    .stroke(Stroke::new(1.0_f32, if active { TEXT_PRIMARY } else { BORDER_STRONG }))
-    .rounding(Rounding::same(7.0))
+    .fill(if active { th.accent } else { th.elevated })
+    .stroke(Stroke::new(1.0_f32, if active { th.accent } else { th.border_strong }))
+    .rounding(Rounding::same(th.radius_control))
     .min_size(Vec2::new(96.0, 28.0));
     ui.add(btn).clicked()
 }
 
 fn ghost_btn(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+    let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
         RichText::new(text)
             .font(FontId::new(11.5, FontFamily::Proportional))
-            .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
+            .color(if enabled { th.text } else { th.muted }),
     )
-    .fill(BG_SURFACE)
-    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-    .rounding(Rounding::same(6.0))
+    .fill(th.elevated)
+    .stroke(Stroke::new(1.0_f32, th.border))
+    .rounding(Rounding::same(th.radius_control))
     .min_size(Vec2::new(0.0, 25.0));
     ui.add_enabled(enabled, btn).clicked()
 }
 
 fn pill_option(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
+    let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
         RichText::new(text)
             .font(FontId::new(11.0, FontFamily::Proportional))
-            .color(if active { BG_CANVAS } else { TEXT_SECONDARY }),
+            .color(if active { th.accent_fg } else { th.muted }),
     )
-    .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
-    .stroke(Stroke::new(1.0_f32, if active { TEXT_PRIMARY } else { BORDER_SUBTLE }))
-    .rounding(Rounding::same(6.0))
+    .fill(if active { th.accent } else { th.elevated })
+    .stroke(Stroke::new(1.0_f32, if active { th.accent } else { th.border }))
+    .rounding(Rounding::same(th.radius_control))
     .min_size(Vec2::new(0.0, 23.0));
     ui.add(btn).clicked()
 }
 
 fn pill_option_hint(ui: &mut egui::Ui, text: &str, active: bool, hint: &str) -> bool {
+    let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
         RichText::new(text)
             .font(FontId::new(11.0, FontFamily::Proportional))
-            .color(if active { BG_CANVAS } else { TEXT_SECONDARY }),
+            .color(if active { th.accent_fg } else { th.muted }),
     )
-    .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
-    .stroke(Stroke::new(1.0_f32, if active { TEXT_PRIMARY } else { BORDER_SUBTLE }))
-    .rounding(Rounding::same(6.0))
+    .fill(if active { th.accent } else { th.elevated })
+    .stroke(Stroke::new(1.0_f32, if active { th.accent } else { th.border }))
+    .rounding(Rounding::same(th.radius_control))
     .min_size(Vec2::new(0.0, 23.0));
     ui.add(btn).on_hover_text(hint).clicked()
 }
@@ -3030,6 +3003,7 @@ fn setting_toggle_row(
     value: bool,
     on_toggle: impl FnOnce(bool),
 ) {
+    let th = active_tokens(ui.ctx());
     ui.horizontal(|ui| {
         let text_w = (ui.available_width() - 64.0).max(180.0);
         ui.allocate_ui_with_layout(
@@ -3039,13 +3013,13 @@ fn setting_toggle_row(
                 ui.label(
                     RichText::new(title)
                         .font(FontId::new(12.5, FontFamily::Proportional))
-                        .color(TEXT_PRIMARY),
+                        .color(th.text),
                 );
                 ui.add(
                     egui::Label::new(
                         RichText::new(desc)
                             .font(FontId::new(11.0, FontFamily::Proportional))
-                            .color(TEXT_MUTED),
+                            .color(th.muted),
                     )
                     .wrap(),
                 );
@@ -3066,17 +3040,18 @@ fn labeled_mono_slider(
     value_text: &str,
     value_01: &mut f32,
 ) -> bool {
+    let th = active_tokens(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(label)
                 .font(FontId::new(11.5, FontFamily::Proportional))
-                .color(TEXT_SECONDARY),
+                .color(th.muted),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(value_text)
                     .font(FontId::new(11.5, FontFamily::Monospace))
-                    .color(TEXT_PRIMARY),
+                    .color(th.text),
             );
         });
     });
@@ -3092,6 +3067,7 @@ fn monochrome_slider(
     width: f32,
     tint_ends: Option<(Color32, Color32)>,
 ) -> (bool, bool) {
+    let th = active_tokens(ui.ctx());
     let height = 20.0;
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(width.max(60.0), height), Sense::click_and_drag());
@@ -3117,7 +3093,7 @@ fn monochrome_slider(
         egui::pos2(rect.right() - pad, rect.center().y + track_h * 0.5),
     );
     ui.painter()
-        .rect_filled(track_rect, Rounding::same(2.5), BAR_EMPTY);
+        .rect_filled(track_rect, Rounding::same(2.5), th.elevated);
 
     if let Some((left_c, right_c)) = tint_ends {
         // Subtle 12-segment warm-to-cool kelvin preview inside track
@@ -3143,7 +3119,7 @@ fn monochrome_slider(
             Vec2::new(track_rect.width() * frac, 3.0),
         );
         ui.painter()
-            .rect_filled(fill_rect, Rounding::same(1.5), Color32::from_rgb(225, 225, 232));
+            .rect_filled(fill_rect, Rounding::same(1.5), th.accent);
     }
 
     let frac = value.clamp(0.0, 1.0);
@@ -3154,17 +3130,18 @@ fn monochrome_slider(
         5.2
     };
     ui.painter()
-        .circle_filled(egui::pos2(thumb_x, track_rect.center().y), thumb_r, TEXT_PRIMARY);
+        .circle_filled(egui::pos2(thumb_x, track_rect.center().y), thumb_r, th.text);
 
     (changed, released)
 }
 
 fn draw_mono_audio_bars(ui: &mut egui::Ui, audio: &crate::model::AudioMetrics, active: bool) {
+    let th = active_tokens(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(66.0, 34.0), Sense::hover());
     ui.painter()
-        .rect_filled(rect, Rounding::same(8.0), BG_SURFACE);
+        .rect_filled(rect, Rounding::same(th.radius_control), th.elevated);
     ui.painter()
-        .rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, BORDER_SUBTLE));
+        .rect_stroke(rect, Rounding::same(th.radius_control), Stroke::new(1.0_f32, th.border));
 
     let vals = if active {
         [audio.level, audio.bass, audio.mid, audio.treble]
@@ -3178,7 +3155,7 @@ fn draw_mono_audio_bars(ui: &mut egui::Ui, audio: &crate::model::AudioMetrics, a
     for (i, v) in vals.iter().enumerate() {
         let bx = inner.left() + i as f32 * (bar_w + gap);
         let track = Rect::from_min_size(egui::pos2(bx, inner.top()), Vec2::new(bar_w, inner.height()));
-        ui.painter().rect_filled(track, Rounding::same(2.0), BAR_EMPTY);
+        ui.painter().rect_filled(track, Rounding::same(2.0), th.elevated);
 
         let fh = (inner.height() * v.clamp(0.08, 1.0)).max(3.0);
         let fill = Rect::from_min_size(
@@ -3188,7 +3165,7 @@ fn draw_mono_audio_bars(ui: &mut egui::Ui, audio: &crate::model::AudioMetrics, a
         ui.painter().rect_filled(
             fill,
             Rounding::same(2.0),
-            if active { TEXT_PRIMARY } else { TEXT_MUTED },
+            if active { th.text } else { th.muted },
         );
     }
 }

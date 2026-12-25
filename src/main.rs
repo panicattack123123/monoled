@@ -67,7 +67,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("monoled")
+            .with_title("mono.led")
             .with_icon(app_icon)
             .with_inner_size([820.0, 580.0])
             .with_min_inner_size([740.0, 500.0])
@@ -78,7 +78,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "monoled",
+        "mono.led",
         options,
         Box::new(move |cc| {
             let mut app = MonoledApp::new(cc, shared, guard, start_minimized, screenshot_path, wait_ble);

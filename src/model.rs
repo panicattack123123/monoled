@@ -468,14 +468,9 @@ impl LedSettings {
     }
 
     pub fn save(&self) {
-        let dir = Self::data_dir();
-        let _ = std::fs::create_dir_all(&dir);
         let path = Self::config_path();
-        let tmp = dir.join("config.json.tmp");
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            let _ = mono_core::win::atomic_write(&path, json.as_bytes());
         }
     }
 }

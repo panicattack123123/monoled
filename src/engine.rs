@@ -1129,7 +1129,7 @@ fn run_effects_worker(shared: Arc<LedShared>, tx: Sender<LedCmd>, ctx: egui::Con
                     snap.audio = AudioMetrics::default();
                 }
             }
-            std::thread::sleep(Duration::from_millis(90));
+            std::thread::sleep(Duration::from_millis(200));
             continue;
         }
 

@@ -225,3 +225,38 @@ pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     };
     (h.rem_euclid(1.0), s, max)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_parse_and_format_roundtrip() {
+        let raw = parse_mac("be:ff:01:02:03:04").unwrap();
+        assert_eq!(format_mac(raw), "BE:FF:01:02:03:04");
+        assert!(parse_mac("not-a-mac").is_none());
+        assert!(parse_mac("1234").is_none());
+    }
+
+    #[test]
+    fn channel_order_and_hsv_roundtrip() {
+        assert_eq!(ChannelOrder::GRB.remap(10, 20, 30), (20, 10, 30));
+        assert_eq!(ChannelOrder::BGR.remap(10, 20, 30), (30, 20, 10));
+        let (h, s, v) = rgb_to_hsv(255, 128, 0);
+        let (r, g, b) = hsv_to_rgb(h, s, v);
+        assert!((r as i16 - 255).abs() <= 1);
+        assert!((g as i16 - 128).abs() <= 1);
+        assert_eq!(b, 0);
+        assert!(is_lotus_name("ELK-BLEDOM01"));
+        assert!(!is_lotus_name(""));
+    }
+
+    #[test]
+    fn kelvin_bounds_are_valid_rgb() {
+        let warm = kelvin_to_rgb(1800);
+        let cool = kelvin_to_rgb(10000);
+        assert_eq!(warm.0, 255);
+        assert!(warm.2 < 40);
+        assert_eq!(cool.2, 255);
+    }
+}
