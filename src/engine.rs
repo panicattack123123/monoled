@@ -22,7 +22,9 @@ use crate::win_api::enumerate_monitors;
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
-    ShowPopup,
+    ShowPopup { from_hotkey: bool },
+    TogglePopup { from_hotkey: bool },
+    FullscreenChanged(bool),
     Toast(String),
 }
 
@@ -1147,6 +1149,20 @@ fn run_effects_worker(shared: Arc<LedShared>, tx: Sender<LedCmd>, ctx: egui::Con
 
         match mode {
             LedMode::Ambilight => {
+                let any_connected = shared
+                    .snapshot
+                    .lock()
+                    .map(|s| s.connected)
+                    .unwrap_or(false);
+                if !any_connected {
+                    // Do not burn CPU/DWM screen capture while no BLE LED strip is connected.
+                    if sampler.is_some() {
+                        sampler = None;
+                    }
+                    last_sent = None;
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
                 let tick_start = Instant::now();
                 if sampler.is_none() {
                     sampler = ScreenSampler::new();

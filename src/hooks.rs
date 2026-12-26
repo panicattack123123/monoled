@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::engine::{LedCmd, LedShared, UiEvent};
 use crate::model::LedMode;
-use crate::win_api::{get_foreground_hwnd, hide_hwnd, is_window_visible, to_wide, wake_hidden_hwnd};
+use crate::win_api::{to_wide, wake_hidden_hwnd};
 
 const HK_POWER: i32 = 1;
 const HK_POPUP: i32 = 2;
@@ -232,21 +232,39 @@ unsafe fn apply_hotkeys(hwnd: HWND, shared: &LedShared) {
     }
     let ca = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     let cas = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
-    if flags.power {
-        let _ = RegisterHotKey(hwnd, HK_POWER, ca, b'L' as u32);
+    let mut failed: Vec<&'static str> = Vec::new();
+    if flags.power && RegisterHotKey(hwnd, HK_POWER, ca, b'L' as u32) == 0 {
+        failed.push("Ctrl+Alt+L");
     }
-    if flags.popup {
-        let _ = RegisterHotKey(hwnd, HK_POPUP, cas, b'L' as u32);
+    if flags.popup && RegisterHotKey(hwnd, HK_POPUP, cas, b'L' as u32) == 0 {
+        failed.push("Ctrl+Alt+Shift+L");
     }
     if flags.brightness {
-        let _ = RegisterHotKey(hwnd, HK_BR_UP, ca, VK_UP as u32);
-        let _ = RegisterHotKey(hwnd, HK_BR_DOWN, ca, VK_DOWN as u32);
+        if RegisterHotKey(hwnd, HK_BR_UP, ca, VK_UP as u32) == 0 {
+            failed.push("Ctrl+Alt+Up");
+        }
+        if RegisterHotKey(hwnd, HK_BR_DOWN, ca, VK_DOWN as u32) == 0 {
+            failed.push("Ctrl+Alt+Down");
+        }
     }
-    if flags.ambilight {
-        let _ = RegisterHotKey(hwnd, HK_AMBILIGHT, ca, b'E' as u32);
+    if flags.ambilight && RegisterHotKey(hwnd, HK_AMBILIGHT, ca, b'E' as u32) == 0 {
+        failed.push("Ctrl+Alt+E");
     }
-    if flags.music {
-        let _ = RegisterHotKey(hwnd, HK_MUSIC, ca, b'B' as u32);
+    if flags.music && RegisterHotKey(hwnd, HK_MUSIC, ca, b'B' as u32) == 0 {
+        failed.push("Ctrl+Alt+B");
+    }
+    if !failed.is_empty() {
+        let lang = shared
+            .settings
+            .lock()
+            .map(|s| s.lang)
+            .unwrap_or_default();
+        let msg = format!(
+            "{}: {}",
+            lang.pick("Хоткей занят", "Hotkey in use"),
+            failed.join(", ")
+        );
+        shared.push_event(UiEvent::Toast(msg));
     }
 }
 
@@ -344,16 +362,10 @@ unsafe extern "system" fn hook_wnd_proc(
                     }
                     HK_POPUP => {
                         let main_hwnd = hctx.shared.main_hwnd.load(Ordering::Relaxed);
-                        let fg = get_foreground_hwnd();
-                        if is_window_visible(main_hwnd) && fg == main_hwnd {
-                            hctx.shared.visible.store(false, Ordering::Relaxed);
-                            hide_hwnd(main_hwnd);
-                        } else {
-                            hctx.shared.push_event(UiEvent::ShowPopup);
-                            hctx.shared.visible.store(true, Ordering::Relaxed);
-                            wake_hidden_hwnd(main_hwnd);
-                            hctx.egui_ctx.request_repaint();
-                        }
+                        hctx.shared
+                            .push_event(UiEvent::TogglePopup { from_hotkey: true });
+                        wake_hidden_hwnd(main_hwnd);
+                        hctx.egui_ctx.request_repaint();
                     }
                     HK_BR_UP => {
                         let _ = hctx.cmd_tx.send(LedCmd::AdjustBrightness(15));

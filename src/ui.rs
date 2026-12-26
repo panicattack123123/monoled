@@ -20,9 +20,11 @@ use crate::model::{
 use crate::protocol::{hsv_to_rgb, rgb_to_hsv, ChannelOrder, HARDWARE_EFFECTS};
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, is_autostart_enabled,
+    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, hide_window_and_restore_focus,
+    is_autostart_enabled, is_monitor_in_fullscreen, is_window_visible, monitor_for_hwnd,
     park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart, set_hwnd_topmost,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, wake_hidden_hwnd, SingleInstanceGuard,
+    show_hwnd_noactivate_topmost, show_window_fullscreen_aware, wake_hidden_hwnd, MonitorTarget,
+    RevealOptions, SingleInstanceGuard, WinEventFullscreenWatcher, WindowAnchor,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub struct MonoledApp {
     cmd_tx: Sender<LedCmd>,
     _instance_guard: Arc<SingleInstanceGuard>,
     _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    fs_watcher: WinEventFullscreenWatcher,
     shutdown_requested: Arc<AtomicBool>,
     tray: Option<AppTray>,
     updater: UpdaterHandle,
@@ -52,6 +55,12 @@ pub struct MonoledApp {
     was_visible: bool,
     pending_reveal: bool,
     repaint_burst: u8,
+    prev_fg_hwnd: isize,
+    temp_topmost: bool,
+    ever_had_focus: bool,
+    last_blur: Option<Instant>,
+    reveal_from_hotkey: bool,
+    hidden_by_fullscreen: bool,
 
     wheel_tex: Option<TextureHandle>,
     hex_buf: String,
@@ -142,28 +151,26 @@ impl MonoledApp {
             let ctx = cc.egui_ctx.clone();
             let sh = shared.clone();
             std::thread::spawn(move || {
-                while !sh.stop.load(Ordering::Relaxed) {
-                    if g.wait_show_requested(200) {
-                        sh.visible.store(true, Ordering::Relaxed);
-                        sh.push_event(UiEvent::ShowPopup);
-                        wake_hidden_hwnd(hwnd);
-                        ctx.request_repaint();
+                while g.wait_show_until_stopped() {
+                    if sh.stop.load(Ordering::Relaxed) {
+                        break;
                     }
+                    sh.push_event(UiEvent::ShowPopup { from_hotkey: false });
+                    wake_hidden_hwnd(hwnd);
+                    ctx.request_repaint();
                 }
             });
         }
 
-        spawn_hidden_poll_guard(
-            hwnd,
-            {
-                let sh = shared.clone();
-                move || sh.visible.load(Ordering::Relaxed)
-            },
-            {
-                let sh = shared.clone();
-                move || sh.stop.load(Ordering::Relaxed)
-            },
-        );
+        let fs_watcher = WinEventFullscreenWatcher::spawn(hwnd, false, {
+            let sh = shared.clone();
+            let ctx = cc.egui_ctx.clone();
+            move |is_fs| {
+                sh.push_event(UiEvent::FullscreenChanged(is_fs));
+                wake_hidden_hwnd(hwnd);
+                ctx.request_repaint();
+            }
+        });
 
         let wheel_tex = Some(build_color_wheel_texture(&cc.egui_ctx, 360));
 
@@ -183,6 +190,7 @@ impl MonoledApp {
             cmd_tx,
             _instance_guard: guard,
             _shutdown_listener,
+            fs_watcher,
             shutdown_requested,
             tray,
             updater,
@@ -196,6 +204,12 @@ impl MonoledApp {
             was_visible: !start_minimized,
             pending_reveal: false,
             repaint_burst: 2,
+            prev_fg_hwnd: 0,
+            temp_topmost: false,
+            ever_had_focus: false,
+            last_blur: None,
+            reveal_from_hotkey: false,
+            hidden_by_fullscreen: false,
             wheel_tex,
             hex_buf: format!("#{:02X}{:02X}{:02X}", init_rgb.0, init_rgb.1, init_rgb.2),
             hex_synced_rgb: init_rgb,
@@ -227,34 +241,79 @@ impl MonoledApp {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
+    fn reveal_now(&mut self, ctx: &egui::Context) {
+        let pinned = self.shared.pinned.load(Ordering::Relaxed);
+        self.theme.sync_now(ctx, self.hwnd);
+        let out = show_window_fullscreen_aware(
+            self.hwnd,
+            RevealOptions {
+                width_logical: 820.0,
+                height_logical: 580.0,
+                anchor: WindowAnchor::Center,
+                monitor: if self.reveal_from_hotkey {
+                    MonitorTarget::ActiveOrCursor
+                } else {
+                    MonitorTarget::Cursor
+                },
+                always_topmost: pinned,
+                toolwindow: false,
+            },
+        );
+        if out.prev_fg_hwnd != 0 {
+            self.prev_fg_hwnd = out.prev_fg_hwnd;
+        }
+        self.temp_topmost = out.topmost_applied;
+        self.ever_had_focus = out.focused;
+        self.hidden_by_fullscreen = false;
+        self.fs_watcher.set_active(pinned);
+        apply_dwm_style_for_theme(
+            self.hwnd,
+            self.theme.tokens.is_dark,
+            self.theme.tokens.border_colorref(),
+        );
+        self.shown_at = Instant::now();
+        self.dwm_applied = true;
+    }
+
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
+        self.set_visible_with_reason(ctx, show, false);
+    }
+
+    fn set_visible_with_reason(&mut self, ctx: &egui::Context, show: bool, from_blur: bool) {
         self.shared.visible.store(show, Ordering::Relaxed);
         if show {
             self.theme.sync_now(ctx, self.hwnd);
-            if !self.was_visible {
+            if !self.was_visible || !is_window_visible(self.hwnd) {
                 self.was_visible = true;
                 self.pending_reveal = true;
                 self.shown_at = Instant::now();
                 self.dwm_applied = false;
+                wake_hidden_hwnd(self.hwnd);
                 ctx.request_repaint();
             } else {
-                let pinned = self.shared.pinned.load(Ordering::Relaxed);
-                show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-                apply_dwm_style_for_theme(
-                    self.hwnd,
-                    self.theme.tokens.is_dark,
-                    self.theme.tokens.border_colorref(),
-                );
-                self.shown_at = Instant::now();
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 2;
                 ctx.request_repaint();
             }
         } else {
+            if from_blur {
+                self.last_blur = Some(Instant::now());
+            }
             self.was_visible = false;
             self.pending_reveal = false;
+            self.ever_had_focus = false;
+            self.hidden_by_fullscreen = false;
+            self.fs_watcher.set_active(false);
             self.repaint_burst = 0;
-            hide_hwnd(self.hwnd);
+            let prev = if from_blur {
+                self.prev_fg_hwnd = 0;
+                0
+            } else {
+                std::mem::take(&mut self.prev_fg_hwnd)
+            };
+            let drop_tm = std::mem::take(&mut self.temp_topmost)
+                || !self.shared.pinned.load(Ordering::Relaxed);
+            hide_window_and_restore_focus(self.hwnd, prev, drop_tm);
         }
     }
 
@@ -262,6 +321,7 @@ impl MonoledApp {
         self.force_quit = true;
         let _ = self.cmd_tx.send(LedCmd::Shutdown);
         self.shared.stop.store(true, Ordering::Relaxed);
+        self._instance_guard.signal_waiter();
         shutdown_hooks(&self.shared);
         if self.screenshot_path.is_none() {
             let deadline = Instant::now() + Duration::from_millis(1200);
@@ -278,10 +338,48 @@ impl MonoledApp {
     fn handle_events_and_tray(&mut self, ctx: &egui::Context) {
         for ev in self.shared.drain_events() {
             match ev {
-                UiEvent::ShowPopup => {
-                    if self.shared.visible.load(Ordering::Relaxed) {
-                        self.shown_at = Instant::now();
-                        self.dwm_applied = false;
+                UiEvent::ShowPopup { from_hotkey } => {
+                    self.reveal_from_hotkey = from_hotkey;
+                    self.set_visible(ctx, true);
+                }
+                UiEvent::TogglePopup { from_hotkey } => {
+                    let currently_open = self.was_visible
+                        && !self.hidden_by_fullscreen
+                        && is_window_visible(self.hwnd)
+                        && get_foreground_hwnd() == self.hwnd;
+                    if currently_open {
+                        self.set_visible(ctx, false);
+                    } else {
+                        let recently_blurred = !from_hotkey
+                            && self
+                                .last_blur
+                                .map(|t| t.elapsed() < Duration::from_millis(220))
+                                .unwrap_or(false);
+                        if !recently_blurred {
+                            self.reveal_from_hotkey = from_hotkey;
+                            self.set_visible(ctx, true);
+                        }
+                    }
+                }
+                UiEvent::FullscreenChanged(is_fs) => {
+                    let is_pinned = self.shared.pinned.load(Ordering::Relaxed);
+                    if !is_pinned {
+                        self.hidden_by_fullscreen = false;
+                        self.fs_watcher.set_active(false);
+                    } else if is_fs && self.was_visible && !self.hidden_by_fullscreen {
+                        self.hidden_by_fullscreen = true;
+                        set_hwnd_topmost(self.hwnd, false);
+                        hide_hwnd(self.hwnd);
+                    } else if !is_fs && self.hidden_by_fullscreen && self.was_visible {
+                        self.hidden_by_fullscreen = false;
+                        show_hwnd_noactivate_topmost(self.hwnd);
+                        apply_dwm_style_for_theme(
+                            self.hwnd,
+                            self.theme.tokens.is_dark,
+                            self.theme.tokens.border_colorref(),
+                        );
+                        self.repaint_burst = 2;
+                        ctx.request_repaint();
                     }
                 }
                 UiEvent::Toast(msg) => self.show_toast(msg),
@@ -504,7 +602,21 @@ impl MonoledApp {
                         if ui.add(pin_btn).clicked() {
                             let next = !is_pinned;
                             self.shared.pinned.store(next, Ordering::Relaxed);
-                            set_hwnd_topmost(self.hwnd, next);
+                            self.fs_watcher.set_active(next);
+                            if next {
+                                let on_fs = monitor_for_hwnd(self.hwnd)
+                                    .is_some_and(|m| is_monitor_in_fullscreen(m.hmonitor, self.hwnd));
+                                if on_fs {
+                                    self.hidden_by_fullscreen = true;
+                                    set_hwnd_topmost(self.hwnd, false);
+                                    hide_hwnd(self.hwnd);
+                                } else {
+                                    set_hwnd_topmost(self.hwnd, true);
+                                }
+                            } else {
+                                self.hidden_by_fullscreen = false;
+                                set_hwnd_topmost(self.hwnd, false);
+                            }
                         }
 
                         // Interactive in-app updater badge
@@ -2679,64 +2791,47 @@ impl eframe::App for MonoledApp {
         // render 1 fresh UI frame while still hidden, then reveal on the very next frame so
         // DWM never flashes a stale/black OpenGL back-buffer.
         if self.startup_stage >= 2 {
-            if is_vis && !self.was_visible {
+            if is_vis && !self.was_visible && !self.hidden_by_fullscreen {
                 self.theme.sync_now(ctx, self.hwnd);
                 self.was_visible = true;
                 self.pending_reveal = true;
                 self.shown_at = Instant::now();
                 self.dwm_applied = false;
             } else if !is_vis && self.was_visible {
-                self.was_visible = false;
-                self.pending_reveal = false;
-                self.repaint_burst = 0;
-                hide_hwnd(self.hwnd);
+                self.set_visible(ctx, false);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
-                self.theme.sync_now(ctx, self.hwnd);
-                show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
-                apply_dwm_style_for_theme(
-                    self.hwnd,
-                    self.theme.tokens.is_dark,
-                    self.theme.tokens.border_colorref(),
-                );
-                self.shown_at = Instant::now();
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 3;
             }
         }
 
-        // eframe 0.29 always calls window.set_visible(true) right after Frame 0.
-        // Always paint full UI on Frame 0 (even when --minimized, parked offscreen) so
-        // the GL swapchain is immediately valid and never solid black.
         let mut force_render_frame = false;
         if self.startup_stage == 0 {
             force_render_frame = true;
+            self.startup_stage = 1;
             if self.hide_after_first_frame {
-                // ViewportCommand::Visible(false) runs in handle_viewport_output right AFTER
-                // post_rendering() + swap_buffers(), hiding the offscreen window cleanly on Frame 0.
-                // Advance directly to stage 2 so a subsequent reopen is never re-hidden.
-                self.startup_stage = 2;
-                self.hide_after_first_frame = false;
                 self.was_visible = false;
                 self.shared.visible.store(false, Ordering::Relaxed);
                 is_vis = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            } else {
-                self.startup_stage = 1;
-                ctx.request_repaint();
             }
+            ctx.request_repaint();
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
-            show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
-            apply_dwm_style_for_theme(
-                self.hwnd,
-                self.theme.tokens.is_dark,
-                self.theme.tokens.border_colorref(),
-            );
-            self.shown_at = Instant::now();
-            self.dwm_applied = true;
+            if self.hide_after_first_frame {
+                self.hide_after_first_frame = false;
+                self.was_visible = false;
+                self.shared.visible.store(false, Ordering::Relaxed);
+                hide_hwnd(self.hwnd);
+                return;
+            }
+            self.reveal_now(ctx);
             self.was_visible = true;
             self.repaint_burst = 2;
+        }
+
+        if self.hidden_by_fullscreen && !force_render_frame {
+            return;
         }
 
         if is_vis && !self.pending_reveal && !self.dwm_applied {
@@ -2749,6 +2844,10 @@ impl eframe::App for MonoledApp {
         }
 
         if is_vis && !self.pending_reveal && self.screenshot_path.is_none() {
+            let fg = get_foreground_hwnd();
+            if fg == self.hwnd {
+                self.ever_had_focus = true;
+            }
             let auto_hide = self
                 .shared
                 .settings
@@ -2758,13 +2857,13 @@ impl eframe::App for MonoledApp {
             if auto_hide
                 && !is_pinned
                 && !self.updater.snapshot().modal_open
+                && self.ever_had_focus
                 && self.shown_at.elapsed() > Duration::from_millis(380)
+                && fg != 0
+                && fg != self.hwnd
             {
-                let fg = get_foreground_hwnd();
-                if fg != 0 && fg != self.hwnd {
-                    self.set_visible(ctx, false);
-                    is_vis = false;
-                }
+                self.set_visible_with_reason(ctx, false, true);
+                is_vis = false;
             }
         }
 

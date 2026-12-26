@@ -21,20 +21,9 @@ use model::LedSettings;
 use ui::MonoledApp;
 use win_api::SingleInstanceGuard;
 
-fn enable_per_monitor_dpi() {
-    #[link(name = "user32")]
-    extern "system" {
-        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
-    }
-    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(-4isize);
-    }
-}
-
 fn main() -> eframe::Result<()> {
     mono_core::updater::cleanup_old_update_files();
-    enable_per_monitor_dpi();
+    mono_core::win::enable_per_monitor_dpi();
     let args: Vec<String> = std::env::args().collect();
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let force_en = args.iter().any(|a| a == "--lang-en");
@@ -73,6 +62,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([740.0, 500.0])
             .with_decorations(false)
             .with_transparent(false)
+            .with_active(!start_minimized)
             .with_visible(false),
         ..Default::default()
     };

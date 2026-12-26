@@ -1,18 +1,19 @@
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::Threading::OpenMutexW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
 
 use crate::model::MonitorInfoItem;
 
 pub use mono_core::win::{
-    apply_dwm_style_for_theme, get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible,
+    apply_dwm_style_for_theme, get_foreground_hwnd, get_system_dpi, hide_hwnd,
+    hide_window_and_restore_focus, is_monitor_in_fullscreen, is_window_visible, monitor_for_hwnd,
     park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_hwnd_topmost,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, to_wide, wake_hidden_hwnd,
+    show_window_fullscreen_aware, to_wide, wake_hidden_hwnd, MonitorTarget, RevealOptions,
+    WinEventFullscreenWatcher, WindowAnchor,
 };
 
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -43,9 +44,23 @@ impl SingleInstanceGuard {
         mono_core::win::SingleInstanceGuard::acquire(MUTEX_NAME, SHOW_EVENT_NAME).map(Self)
     }
 
-    pub fn wait_show_requested(&self, timeout_ms: u32) -> bool {
-        self.0.wait_show_requested(timeout_ms)
+    pub fn wait_show_until_stopped(&self) -> bool {
+        self.0.wait_show_until_stopped()
     }
+
+    pub fn signal_waiter(&self) {
+        self.0.signal_waiter();
+    }
+}
+
+pub fn show_hwnd_noactivate_topmost(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        ShowWindow(hwnd_raw as HWND, SW_SHOWNOACTIVATE);
+    }
+    set_hwnd_topmost(hwnd_raw, true);
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -100,33 +115,13 @@ pub fn enumerate_monitors() -> Vec<MonitorInfoItem> {
     list
 }
 
-/// Returns true if a non-desktop foreground window covers the full monitor rectangle
-/// (e.g. fullscreen game, fullscreen YouTube/VLC/Netflix video).
+/// Returns true if a non-desktop window is fullscreen on the monitor covering `(mon_left, mon_top, mon_w, mon_h)`
+/// (works on multi-monitor setups even when another monitor holds keyboard focus).
 pub fn is_monitor_fullscreen(mon_left: i32, mon_top: i32, mon_w: i32, mon_h: i32) -> bool {
-    unsafe {
-        let fg: HWND = GetForegroundWindow();
-        if fg.is_null() {
-            return false;
-        }
-        let mut class_buf = [0u16; 64];
-        let len = GetClassNameW(fg, class_buf.as_mut_ptr(), class_buf.len() as i32);
-        if len > 0 {
-            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-            if matches!(
-                class_name.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            ) {
-                return false;
-            }
-        }
-        let mut wr: RECT = std::mem::zeroed();
-        if GetWindowRect(fg, &mut wr) == 0 {
-            return false;
-        }
-        let tol = 2;
-        wr.left <= mon_left + tol
-            && wr.top <= mon_top + tol
-            && wr.right >= mon_left + mon_w - tol
-            && wr.bottom >= mon_top + mon_h - tol
-    }
+    let pt = POINT {
+        x: mon_left + (mon_w / 2),
+        y: mon_top + (mon_h / 2),
+    };
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) as isize };
+    is_monitor_in_fullscreen(hmon, 0)
 }
